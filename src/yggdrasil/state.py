@@ -298,6 +298,8 @@ def alert(kind: str, message: str, **fields) -> dict:
     entry = {"ts": util.iso(), "id": "al-" + uuid.uuid4().hex[:12], "kind": kind, "message": message,
              "class": alertkinds.classify(kind, fields), "next_step": alertkinds.next_step(kind)}
     entry.update(fields)
+    if util.read_only():
+        return entry  # a sandbox-local reader writes no alert; its refusal carries the message (v1.1.2)
     util.append_line(root() / "alerts.jsonl", entry)
     return entry
 

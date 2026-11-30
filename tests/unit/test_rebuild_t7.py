@@ -1,8 +1,8 @@
 """Rebuild task 7: records from before the rebuild are upgraded without losing an obligation or an
 interlock, the replaced state-root stores are deleted, and settled obligation stamps are compacted."""
 
-from test_round2 import clear_caches, world  # noqa: F401  (shared fixture)
-from test_round3 import uncleared
+from test_fixes_02 import clear_caches, world  # noqa: F401  (shared fixture)
+from test_fixes_03 import uncleared
 from test_rebuild_t4 import SPAWNED, given
 
 

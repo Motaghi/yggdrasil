@@ -36,6 +36,9 @@ NEXT_STEPS = {
     "ygg-cancel-interrupted": 'Tell your main session "finish the cancel".',  # A11.1 AC-13
     "ygg-clone-replaced": ("Ask your main session why the lane's clone keeps running out of time; inspect the kept "
                            "boxes before you move them."),  # v1.1.1
+    "ygg-merge-check-uncertain": ("Check the process id this alert names (ps -p <pid> -o pid,lstart,command). If it "
+                                  "is the old merge check, stop it yourself; the next conductor tick then records "
+                                  "the check as failed, and ygg merge check runs a new one."),  # v1.1.2
 }
 USER_KINDS = frozenset(NEXT_STEPS)
 UNCERTAIN_USER_AFTER_SECONDS = 300

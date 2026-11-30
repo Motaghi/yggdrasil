@@ -30,8 +30,8 @@ def codex(tmp_path):
 
 
 def test_every_row_the_pin_needs_is_listed(reprobe):
-    assert set(reprobe.ROWS) == {"P-1", "P-3", "P-4", "P-5", "P-7", "P-8", "P-10", "P-12", "P-13", "CB-16", "CB-25",
-                                 "CB-28"}
+    assert set(reprobe.ROWS) == {"P-1", "P-3", "P-4", "P-5", "P-7", "P-8", "P-10", "P-12", "P-13", "P-14", "CB-16",
+                                 "CB-25", "CB-28"}
 
 
 def test_every_row_but_the_live_ones_is_registered_with_a_runner(reprobe):

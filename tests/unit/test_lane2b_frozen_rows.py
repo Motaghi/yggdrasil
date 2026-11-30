@@ -158,7 +158,7 @@ def test_a_lane_creation_interrupted_before_its_branch_keeps_the_recorded_point(
 
 # ---------------------------------------------------------------- lane 2 review round 2, the cancel items
 
-from test_round2 import package, world  # noqa: E402,F401  (shared fixture)
+from test_fixes_02 import package, world  # noqa: E402,F401  (shared fixture)
 
 
 def _fold_record(activation):

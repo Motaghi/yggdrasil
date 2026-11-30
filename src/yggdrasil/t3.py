@@ -1,25 +1,25 @@
-"""T3 launcher on the lifecycle facts (A5.1 to A5.4; rulings 72, 73 and 105 to 108). Every `t3` call lives here.
+"""T3 launcher on the lifecycle facts (A5.1 to A5.4). Every `t3` call lives here.
 
 - Selection (A5.3): a Claude node runs through T3 only when the configured binary (`YGG_T3_BIN` or the
   `t3_bin` setting; PATH is never searched) reports a CLI and a server version that are both supported and
   equal. Otherwise the headless launcher runs and the fallback is logged.
-- One activation per launch (ruling 107): the node's first activation starts its thread (`thread start`,
+- One activation per launch: the node's first activation starts its thread (`thread start`,
   titled `<node> <activation>`); each later one sends into the same thread (`thread send`). A node has at
   most one unsettled activation; work that arrives while its run is alive waits as owed work.
-- Messages (ruling 105, Batch B B30): the message is the marker line `[ygg <activation> <msg-id>]` plus a
+- Messages: the message is the marker line `[ygg <activation> <msg-id>]` plus a
   fixed notice naming a private prompt file (mode 0600 in the activation's launch folder). No prompt, brief
   or message body is ever on a command line.
 - Gate and final check: the `spawned` fact is committed under the journal lock (the reservation must be the
   node's newest and unsettled), then the stop and pause markers and the revocation record are read under the
   creation lock, before the T3 call. A refusal there is positive no-agent evidence (aborted).
-- Evidence (ruling 106): from `thread show --json`. The activation's run is the run of its marker message;
+- Evidence: from `thread show --json`. The activation's run is the run of its marker message;
   alive is `starting` or `running` on that run; `completed` and `failed` are its exit (code 0 and 1, the
   failure classed by the capacity classifier on the last assistant message); exit 1 with "no longer
   available" is gone (dead with no exit record: uncertain until `ygg node release`, I2); anything else is
   unknown and held. A call whose outcome is unknown leaves the activation uncertain until a tick finds its
   thread (`thread list` by title) or its marker (`thread show`); a readable answer without either retries
   the call once inside the same activation (AC-61, AC-18).
-- Stop (ruling 108): T3 sessions are not signalled. A stopped node's next tool call is denied by the guard
+- Stop: T3 sessions are not signalled. A stopped node's next tool call is denied by the guard
   hook and nothing more is sent to it; a reply already being written finishes.
 """
 
@@ -1165,7 +1165,7 @@ def _last_assistant(payload: dict) -> str:
 
 
 def classify(payload: dict, activation: str, identity: dict) -> dict:
-    """The activation's evidence from one readable `thread show` (ruling 106)."""
+    """The activation's evidence from one readable `thread show`."""
     thread = payload["thread"]
     unknown = {"state": "unknown"}
     if not identity.get("title") or thread.get("title") != identity["title"]:
@@ -1239,7 +1239,7 @@ _EVIDENCE: dict = {}
 
 def evidence(node_id: str, activation: str) -> dict:
     """Fresh evidence for a T3 activation (memoised for one second within a process, so one status read asks
-    T3 once per activation). `pending` while a call's outcome is unknown; else ruling 106's values."""
+    T3 once per activation). `pending` while a call's outcome is unknown; else the evidence values above."""
     ident = identity(node_id, activation) or {}
     if ident.get("pending"):
         return {"state": "pending"}
@@ -1261,8 +1261,8 @@ def evidence(node_id: str, activation: str) -> dict:
 
 
 def _find_by_title(node_id: str, activation: str, ident: dict) -> str | None:
-    """After a wiped state root, a started thread is found again by its journalled worktree and title
-    (ruling 73); exactly one match counts, and its id is recorded."""
+    """After a wiped state root, a started thread is found again by its journalled worktree and title;
+    exactly one match counts, and its id is recorded."""
     if not ident.get("worktree") or not ident.get("title"):
         return None
     result = run("thread", "list", "--project", str(ident["worktree"]), "--json")
@@ -1390,7 +1390,7 @@ def reuse_hold(node_id: str) -> str | None:
 
 def _reuse_problem(node_id: str, payload: dict) -> str | None:
     """Why the thread may not take another activation now, or None. Fresh details must show it is this node's
-    (title, project) and that the run of the activation whose marker is its last message has ended (ruling 106):
+    (title, project) and that the run of the activation whose marker is its last message has ended:
     a running, active, interrupted or otherwise unknown thread is held."""
     try:
         markers = _markers(payload)

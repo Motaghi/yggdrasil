@@ -6,6 +6,7 @@ import difflib
 import json
 import os
 import re
+import stat
 from functools import lru_cache
 from pathlib import Path
 
@@ -106,8 +107,8 @@ def _load(path) -> dict:
 
 
 class BrokenFileError(util.YggError):
-    """A config or profile file that is not valid YAML, not valid text, or not a mapping. The message names the file
-    and, for a YAML error, its line; it never quotes the file."""
+    """A config or profile file that cannot be read, is not valid YAML or text, or is not a mapping. The message
+    names the file and, for a YAML error, its line; it never quotes the file."""
 
     def __init__(self, path, problem: str):
         super().__init__(util.EXIT_USAGE, str(path) + ": " + problem)
@@ -120,16 +121,19 @@ def _broken(path, problem: str) -> dict:
 
 def _load_strict(path) -> dict:
     """The user's own config file or the profile. A file that exists but is not valid YAML, not valid text, or not a
-    mapping is an error that names it; an empty file (or one holding only comments) is an empty config, and a file
-    that cannot be read is treated as missing. The message is a fixed category and a line number, never the
-    parser's text: that text can echo an alias or a tag taken from the file, which may be a secret."""
+    mapping is an error that names it; an empty file (or one holding only comments) is an empty config, a missing
+    file is no config, and a file that exists but cannot be read is an error. The message is a fixed category and a
+    line number, never the parser's text: that text can echo an alias or a tag taken from the file, which may be a
+    secret."""
     # Every refusal is raised outside the except blocks, so the parser's exception (whose text can echo the file) is
     # never chained to it and no traceback can show it.
     problem = None
     try:
         text = Path(path).read_text()
-    except OSError:
+    except (FileNotFoundError, NotADirectoryError):
         return {}
+    except OSError:
+        problem = "cannot be read"
     except UnicodeDecodeError:
         problem = "not valid YAML"
     if problem is not None:
@@ -199,10 +203,24 @@ def user_config_path() -> Path | None:
     local = Path.cwd() / "yggdrasil.yaml"
     # The working-directory lookup is for the user's own shell only; managed sessions run in
     # agent-writable worktrees and get YGG_CONFIG from the conductor instead.
-    if local.is_file():
+    if _discovered(local):
         return local.resolve()
     home = Path.home() / ".config" / "yggdrasil" / "config.yaml"
-    return home if home.is_file() else None
+    return home if _discovered(home) else None
+
+
+def _discovered(path: Path) -> bool:
+    """Whether a discovered config candidate is a file. A missing candidate is skipped; one whose existence or
+    type can't be established (its stat fails, for example on a folder that can't be searched) is an error that
+    names it, so the command stops and never falls back to the next candidate or the defaults (v1.1.2)."""
+    problem = None
+    try:
+        return stat.S_ISREG(os.stat(path).st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except (OSError, ValueError):
+        problem = "cannot be read"
+    raise BrokenFileError(path, problem)
 
 
 def _resolve_paths(data: dict, base: Path) -> dict:
@@ -457,8 +475,10 @@ def explain(key: str | None, project: str | None, package: str | None, as_json: 
              for k, (v, s) in sorted(values.items())]
     if as_json:
         return util.redact(json.dumps(items) + "\n")
-    return util.redact("".join(("# " + COMMENTS[i["key"]] + "\n" if i["key"] in COMMENTS else "") +
-                   i["key"] + " = " + json.dumps(i["value"]) + "  (" + i["source"] + ")\n" for i in items))
+    # Each key's lines are redacted on their own, so a quote in one value never reaches into the next (v1.1.2).
+    return "".join(util.redact(("# " + COMMENTS[i["key"]] + "\n" if i["key"] in COMMENTS else "") +
+                               i["key"] + " = " + json.dumps(i["value"]) + "  (" + i["source"] + ")\n")
+                   for i in items)
 
 
 def _subkey(key: str, project: str | None, package: str | None) -> tuple:
@@ -488,7 +508,7 @@ def validate(project: str | None = None, *, check_plugins: bool = True, scan_tra
     user's config and profile files, never the tracker."""
     problems = untrusted_code_settings() + misplaced_agreements()
     if problems:
-        raise util.usage(util.redact("\n".join(problems)))
+        raise util.usage("\n".join(util.redact(problem) for problem in problems))
     for label, values in file_layers()[1:]:
         for key in values:
             if key not in SCHEMA:
@@ -519,7 +539,7 @@ def validate(project: str | None = None, *, check_plugins: bool = True, scan_tra
             if problem:
                 problems.append(problem)
     if problems:
-        raise util.usage(util.redact("\n".join(problems)))
+        raise util.usage("\n".join(util.redact(problem) for problem in problems))
 
 
 COMMENTS = {

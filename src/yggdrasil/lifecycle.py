@@ -14,7 +14,6 @@ settled from a live process or an exit record is uncertain and waits for the use
 
 from __future__ import annotations
 
-import json
 import os
 import re
 import subprocess
@@ -326,7 +325,7 @@ def revoked_path(activation: str) -> Path:
 
 
 def write_local(path: Path, payload: dict) -> None:
-    util.atomic_write(path, json.dumps(payload) + "\n")
+    util.atomic_write(path, util.json_text(payload) + "\n", verbatim=True)
 
 
 def signalled_path(activation: str) -> Path:

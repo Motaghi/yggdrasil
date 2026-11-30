@@ -1,6 +1,6 @@
 """Ruling 75 / AC-90: a delivery setting the programme layer supplies reports source `programme`."""
 
-from test_round2 import clear_caches, world  # noqa: F401  (shared fixture)
+from test_fixes_02 import clear_caches, world  # noqa: F401  (shared fixture)
 
 
 def set_programme_config(values):

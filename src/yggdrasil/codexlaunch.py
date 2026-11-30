@@ -84,10 +84,13 @@ def is_probed(line: str | None, platform: str | None) -> bool:
 
 
 def unprobed_platform(line: str | None, platform: str | None) -> str | None:
-    """The platform when the exact version line is probed on some other platform but not on this one; None when
-    it is probed here, probed nowhere, or the platform is not checked."""
+    """The platform when the exact version line is not probed on it and the text should name the platform: no
+    version is probed on this platform, or this version is probed on another one. None when it is probed here,
+    when this platform has probed versions but this one is probed nowhere, or the platform is not checked."""
     if platform is None or is_probed(line, platform):
         return None
+    if not any(p == platform for p, _ in CODEX_PROBED_VERSIONS):
+        return platform
     return platform if any(v == line for _, v in CODEX_PROBED_VERSIONS) else None
 
 
@@ -260,19 +263,42 @@ def _user_provider() -> tuple[str | None, dict | None]:
     return name, kept
 
 
+def custom_endpoint() -> bool:
+    """Whether the user's provider sends requests to its own `base_url`: such a session gets neither
+    CODEX_API_KEY nor the login links (its provider's own `env_key` still passes)."""
+    return _is_custom(_user_provider()[1])
+
+
+def _is_custom(table: dict | None) -> bool:
+    value = (table or {}).get("base_url")
+    return isinstance(value, str) and bool(value.strip())
+
+
+def provider_policy() -> dict:
+    """One read of the user's provider and the credential policy that follows from it. A launch takes it once and
+    pins it for the activation: the hermetic config, the login links, the session's environment and the command
+    exclusions all use this one decision, so a change to the source config during the launch cannot split them.
+    {"provider", "table", "custom", "withheld", "excluded"}: `withheld` is empty unless `custom`."""
+    provider, table = _user_provider()
+    custom = _is_custom(table)
+    return {"provider": provider, "table": table, "custom": custom,
+            "withheld": withheld_sign_in(table, read=False) if custom else [],
+            "excluded": excluded_names(table, read=False)}
+
+
 def user_provider() -> tuple[str | None, dict | None]:
     """The provider the hermetic config names: the user's `model_provider` value and that one provider table
     (allowed keys only), or (None, None) for Codex's default provider."""
     return _user_provider()
 
 
-def excluded_names(table: dict | None = None, *, read: bool = True) -> list[str]:
-    """The variables Codex keeps out of the commands it runs for the agent: the Codex and OpenAI keys, the
-    provider's `env_key` and every variable its `env_http_headers` names."""
+def provider_names(table: dict | None = None, *, read: bool = True) -> list[str]:
+    """The variables the user's provider names as its own: its `env_key` and every value of its
+    `env_http_headers` mapping."""
     if table is None and read:
         table = _user_provider()[1]
-    names = list(CODEX_KEY_NAMES)
     table = table or {}
+    names = []
     if isinstance(table.get("env_key"), str) and table["env_key"]:
         names.append(table["env_key"])
     headers = table.get("env_http_headers")
@@ -281,17 +307,33 @@ def excluded_names(table: dict | None = None, *, read: bool = True) -> list[str]
     return list(dict.fromkeys(names))
 
 
-def config_text(*, reviewer: bool = False) -> str:
+def withheld_sign_in(table: dict | None = None, *, read: bool = True) -> list[str]:
+    """The Codex and OpenAI sign-in variables a custom-endpoint session must not have after every overlay: each of
+    CODEX_KEY_NAMES that the provider does not name as its own key or header variable."""
+    own = set(provider_names(table, read=read))
+    return [name for name in CODEX_KEY_NAMES if name not in own]
+
+
+def excluded_names(table: dict | None = None, *, read: bool = True) -> list[str]:
+    """The variables Codex keeps out of the commands it runs for the agent: the Codex and OpenAI keys, the
+    provider's `env_key` and every variable its `env_http_headers` names."""
+    if table is None and read:
+        table = _user_provider()[1]
+    return list(dict.fromkeys(list(CODEX_KEY_NAMES) + provider_names(table, read=False)))
+
+
+def config_text(*, reviewer: bool = False, policy: dict | None = None) -> str:
     """The whole `config.toml` of a hermetic Codex home."""
-    return _config(reviewer)[0]
+    return _config(reviewer, policy)[0]
 
 
-def _config(reviewer: bool) -> tuple[str, list[str]]:
-    """The hermetic `config.toml` and the variable names its `shell_environment_policy` excludes, from one read
-    of the user's provider, so the builder's command line repeats exactly what the file says."""
+def _config(reviewer: bool, policy: dict | None = None) -> tuple[str, list[str]]:
+    """The hermetic `config.toml` and the variable names its `shell_environment_policy` excludes, from one
+    provider policy (`provider_policy`), so the builder's command line repeats exactly what the file says."""
     lines = []
-    provider, table = _user_provider()
-    excluded = excluded_names(table, read=False)
+    policy = policy if policy is not None else provider_policy()
+    provider, table = policy["provider"], policy["table"]
+    excluded = list(policy["excluded"])
     if provider:
         lines.append("model_provider = " + _toml_string(provider))
     lines.append('approval_policy = "never"')
@@ -339,16 +381,19 @@ def _write_new(path: Path, data: bytes, mode: int) -> None:
         os.close(descriptor)
 
 
-def write_home(activation: str, *, reviewer: bool = False, probed: bool = True, version: str | None = None) -> dict:
+def write_home(activation: str, *, reviewer: bool = False, probed: bool = True, version: str | None = None,
+               policy: dict | None = None) -> dict:
     """Write `<state root>/launch/<activation>/codex-home/` (0700) holding `config.toml` and, when the user has a
     safe Yggdrasil Codex login and the Codex version is probed, `auth.json` and `auth.lock` as links into the login
     folder. The launching environment's own Codex login is never read.
 
-    Returns {"home", "links", "sign_in", "excluded", "login"}: whether the links were made; the text `ygg status`
-    shows for a reviewer that got none for a reason (an unprobed version, named with the platform when
+    Returns {"home", "links", "sign_in", "excluded", "login", "policy"}: whether the links were made; the text
+    `ygg status` shows for a reviewer that got none for a reason (an unprobed version, named with the platform when
     that version is probed only elsewhere, or a login folder that failed a check);
-    the names the config keeps from the agent's commands; and the login folder linked (the lease's folder). A
-    builder whose login folder fails a check is refused instead."""
+    the names the config keeps from the agent's commands; the login folder linked (the lease's folder); and the
+    provider policy read once for this activation, which the config, the links and the caller's environment
+    filtering all use (`policy`, the launch preflight's read; None reads it here). A builder whose login folder
+    fails a check is refused instead."""
     home = home_path(activation)
     util.ensure_dir(home.parent)
     if home.is_symlink() or (home.exists() and not home.is_dir()):
@@ -358,12 +403,13 @@ def write_home(activation: str, *, reviewer: bool = False, probed: bool = True, 
     for entry in os.listdir(home):
         if entry not in ("config.toml",) + LOGIN_LINKS:
             raise util.refuse(LAUNCH + "the Codex home " + str(home) + " holds " + entry)
-    text, excluded = _config(reviewer)
+    policy = policy if policy is not None else provider_policy()
+    text, excluded = _config(reviewer, policy)
     _write_new(home / "config.toml", text.encode(), 0o600)
     links, sign_in = False, None
     from . import codexsignin
     try:
-        login = checked_login(probed=probed)
+        login = checked_login(probed=probed, custom=policy["custom"])
     except codexsignin.LocationRefused:
         raise  # a forbidden location refuses every Codex launch, a reviewer's too
     except util.YggError as error:
@@ -387,20 +433,23 @@ def write_home(activation: str, *, reviewer: bool = False, probed: bool = True, 
     finally:
         os.close(descriptor)
     return {"home": home, "links": links, "sign_in": sign_in, "excluded": excluded,
-            "login": str(login) if links else None}
+            "login": str(login) if links else None, "policy": policy}
 
 
 def _refusal_text(error: util.YggError) -> str:
     return str(error.message).removeprefix("REFUSED: ")
 
 
-def checked_login(*, probed: bool = True) -> Path | None:
+def checked_login(*, probed: bool = True, custom: bool | None = None, prepare: bool = True) -> Path | None:
     """The login folder `L` a Codex session links to, or None when it gets no links.
 
     The location check refuses every Codex launch while something exists at `L`. The folder and file checks work through one descriptor of
     `L` opened without following links, so `L` cannot be swapped between the check and the use; they raise for a
-    builder and for a probed reviewer (the caller turns that into the reviewer's status text). A missing `L`, a
-    missing `auth.json` and an unprobed version mean no links; launches never create `L`."""
+    builder and for a probed reviewer (the caller turns that into the reviewer's status text). The folder's safety
+    and its eligibility (`eligibility_problem`) are checked before a custom provider or a missing `auth.json`
+    returns. A missing `L`, a missing `auth.json` and an unprobed version mean no links; launches never create
+    `L`. `custom`: the launch's pinned provider decision (`provider_policy`); None reads the provider here. `prepare` False (the launch
+    preflight) checks only: a missing `auth.lock` is left for the launch to create."""
     from . import codexsignin
     login = codexsignin.login_dir()
     if not os.path.lexists(login):
@@ -408,13 +457,28 @@ def checked_login(*, probed: bool = True) -> Path | None:
     # One existence probe decides both: whatever is at `L` from here on is checked before it is used.
     codexsignin.check_location(login)
     if not probed:
-        return None
+        return None  # an unprobed version gets no links; the launch preflight checks the folder as probed
+    if custom is None:
+        custom = custom_endpoint()
+    # Folder safety (the descriptor) and the full login-folder eligibility, all three locks included, are settled
+    # before any branch that gives no links, so a custom provider and a folder without auth.json are checked too.
     descriptor = codexsignin.open_dir(login, LAUNCH)
     try:
+        eligible = codexsignin.eligibility_problem(descriptor, login) is None
+        if custom:
+            return None  # a provider with its own base_url never gets the login
+        if not codexsignin.known_entries(descriptor):
+            return None  # a folder Yggdrasil did not set up is never linked or written to; doctor names it
         codexsignin.check_login_file(descriptor, login, LAUNCH)
         if not codexsignin.login_file_ok(descriptor):
             return None
-        codexsignin.ensure_file(descriptor, "auth.lock", login, LAUNCH)
+        unsafe = codexsignin._unsafe_entry(descriptor, login, codexsignin.LOCK_FILE)
+        if unsafe is not None:
+            raise util.refuse(LAUNCH + unsafe)  # v1.1.1's refusal for an unsafe auth.lock
+        if not eligible:
+            return None  # an unsafe refresh lock, lease, `log` or `tmp`: not eligible, so no links; doctor names it
+        if prepare:
+            codexsignin.ensure_file(descriptor, "auth.lock", login, LAUNCH)
     finally:
         os.close(descriptor)
     return login
@@ -494,38 +558,73 @@ def claim_holder(path: Path) -> int | None:
 def take_lease_at(login: Path, timeout: float) -> int | None:
     """The shared sign-in lease on `<login>/.ygg-sign-in.lock` for exactly this login folder (the one recorded at
     launch, never one read again from configuration), with the login folder's checks; None when the folder holds
-    no safe login or the lease is not had within `timeout` seconds. The descriptor is not inherited."""
+    no safe login, is not eligible, or the lease is not had within `timeout` seconds. The descriptor is not
+    inherited."""
+    return lease_at(login, timeout)[0]
+
+
+def lease_at(login: Path, timeout: float) -> tuple[int | None, str | None]:
+    """(the lease as `take_lease_at` takes it, or None; why the folder is not eligible, or None). The folder's
+    safety and its full eligibility (`codexsignin.eligibility_problem`: known entries, the three locks, `log` and
+    `tmp`) and a present `auth.json` that is not a regular file of the user's are checked through one descriptor
+    before the lease file is touched, and again on every way out without a lease and once the lease is held. So
+    an entry that changed type after the links were written, while the lease file was opened or while the lease
+    was awaited, gives no lease and names the problem. Only a missing `auth.json` and a time-out or lock failure
+    on a folder that is still eligible give no lease and no problem."""
     from . import codexsignin
     try:
         folder = codexsignin.open_dir(login, "")
-    except util.YggError:
+    except util.YggError as error:
+        return None, _refusal_text(error)
+    descriptor = None
+    unsafe = str(login) + "/" + LEASE_FILE + " is not a regular file of yours"
+
+    def problem_now() -> str | None:
+        found = codexsignin.eligibility_problem(folder, login)
+        if found is not None:
+            return found
+        try:
+            codexsignin.check_login_file(folder, login, "")
+        except util.YggError as error:
+            return _refusal_text(error)
         return None
     try:
+        problem = problem_now()
+        if problem is not None:
+            return None, problem
         if not codexsignin.login_file_ok(folder):
-            return None
-        codexsignin.ensure_file(folder, LEASE_FILE, login, "")
-        descriptor = os.open(LEASE_FILE, os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=folder)
-    except (OSError, util.YggError):
-        return None
-    finally:
-        os.close(folder)
-    found = os.fstat(descriptor)
-    if not stat.S_ISREG(found.st_mode) or found.st_uid != os.getuid() or found.st_nlink != 1:
-        os.close(descriptor)
-        return None
-    deadline = time.monotonic() + max(0.0, float(timeout))
-    while True:
+            # No usable auth.json now: it is missing (no login, nothing to lease, no problem), or it or the folder
+            # changed since the check above, which the check run again names.
+            return None, problem_now()
         try:
-            fcntl.flock(descriptor, fcntl.LOCK_SH | fcntl.LOCK_NB)
-            return descriptor
-        except BlockingIOError:
-            if time.monotonic() >= deadline:
-                os.close(descriptor)
-                return None
-            time.sleep(0.05)
-        except OSError:
+            codexsignin.ensure_file(folder, LEASE_FILE, login, "")
+            descriptor = os.open(LEASE_FILE, os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                                 dir_fd=folder)
+            found = os.fstat(descriptor)
+        except (OSError, util.YggError):
+            return None, problem_now() or unsafe
+        if not stat.S_ISREG(found.st_mode) or found.st_uid != os.getuid() or found.st_nlink != 1:
+            return None, problem_now() or unsafe
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while True:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    return None, problem_now()  # an ordinary time-out names nothing
+                time.sleep(0.05)
+            except OSError:
+                return None, problem_now()
+        problem = problem_now()
+        if problem is not None:
+            return None, problem
+        held, descriptor = descriptor, None
+        return held, None
+    finally:
+        if descriptor is not None:
             os.close(descriptor)
-            return None
+        os.close(folder)
 
 
 def ensure_lease_holder(activation: str, data: dict, pid, started: str | None) -> bool:

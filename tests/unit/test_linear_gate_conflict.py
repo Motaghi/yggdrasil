@@ -10,7 +10,7 @@ import time
 import pytest
 
 from yggdrasil import util
-from test_round2 import world  # noqa: F401  (shared fixture)
+from test_fixes_02 import world  # noqa: F401  (shared fixture)
 
 JOURNAL = "initiatives/alpha/documents/journal.md"
 COUNTERS = "_ygg/counters.json"

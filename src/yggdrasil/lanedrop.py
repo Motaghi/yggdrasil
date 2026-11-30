@@ -15,7 +15,6 @@ packages, lane, head, drop_point, commits, at, completed_at}], "creations": {lan
 
 from __future__ import annotations
 
-import json
 import uuid
 
 from . import util
@@ -44,7 +43,7 @@ def _load(project: str) -> dict:
 
 def _save(project: str, data: dict) -> None:
     util.ensure_dir(_path(project).parent)
-    util.atomic_write(_path(project), json.dumps(data, indent=2))
+    util.atomic_write(_path(project), util.json_text(data, indent=2), verbatim=True)
 
 
 def recorded_syncs(project: str) -> dict:

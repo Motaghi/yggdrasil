@@ -1,0 +1,2 @@
+test_internal_labels_removed_from_comments_names_and_claim	AC-25 signed examples expect empty matches and listings, exactly the stub result
+test_missing_config_preserves_status_fallback	AC-28 row 2 expects exit 0, exactly the stub result

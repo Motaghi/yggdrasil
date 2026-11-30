@@ -1,7 +1,7 @@
 """Profile support: model routing for the main session and launched nodes, and the outside pause dir."""
 
 from yggdrasil import util
-from test_round2 import clear_caches, world  # noqa: F401  (fixture and helper)
+from test_fixes_02 import clear_caches, world  # noqa: F401  (fixture and helper)
 
 
 def write_profile(world, text):

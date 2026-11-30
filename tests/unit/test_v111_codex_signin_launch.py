@@ -753,14 +753,18 @@ def test_a_reviewer_is_refused_too_when_the_login_folder_lies_in_a_forbidden_pla
         assert "lies inside" in _refusal(caught)
 
 
-def test_a_reviewer_on_a_version_probed_elsewhere_is_told_the_platform(home, monkeypatch):
+def test_a_reviewer_on_linux_is_told_the_platform_for_any_version(home, monkeypatch):
     _login(home)
     monkeypatch.setattr(codexlaunch, "current_platform", lambda: "linux")
+    linux = ("unprobed: no shared sign-in; Codex's shared sign-in is not probed on linux; "
+             "use a model provider with its own key")
     written = codexlaunch.write_home("act-0071", reviewer=True, probed=False, version="codex-cli 0.170.0")
     assert written["links"] is False
-    assert written["sign_in"] == ("unprobed: no shared sign-in; Codex's shared sign-in is not probed on linux; "
-                                  "use a model provider with its own key")
+    assert written["sign_in"] == linux
     written = codexlaunch.write_home("act-0072", reviewer=True, probed=False, version="codex-cli 0.171.0")
+    assert written["sign_in"] == linux
+    monkeypatch.setattr(codexlaunch, "current_platform", lambda: "darwin")
+    written = codexlaunch.write_home("act-0073", reviewer=True, probed=False, version="codex-cli 0.171.0")
     assert written["sign_in"] == "unprobed: no shared sign-in"
 
 

@@ -8,7 +8,7 @@ import pytest
 import yaml
 
 from yggdrasil import commands, journal, reducer, util
-from test_round2 import clear_caches, world  # noqa: F401  (shared fixture)
+from test_fixes_02 import clear_caches, world  # noqa: F401  (shared fixture)
 
 
 @pytest.fixture

@@ -3,7 +3,7 @@
 import pytest
 
 from yggdrasil import util
-from test_round2 import clear_caches, world  # noqa: F401  (shared fixture)
+from test_fixes_02 import clear_caches, world  # noqa: F401  (shared fixture)
 
 
 def test_a_zero_settle_delay_is_refused_with_the_linear_tracker(world, monkeypatch):

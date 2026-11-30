@@ -27,11 +27,39 @@ _KEY_SHAPES = (r"(?:lin_api_|lin_oauth_|sk-(?:ant|proj|svcacct|admin)-|gh[opsur]
                r"|(?:AKIA|ASIA)[A-Z0-9]{16}|xox[abposr]-[A-Za-z0-9-]+")
 _TOKEN_SHAPES = (r"(?<![A-Za-z0-9])sk-[A-Za-z0-9]{32,}"
                  r'|(?P<refresh>\\?"refresh_token\\?"\s*:\s*\\?")[^"\\]{20,}')
+# Redaction's wider reading (v1.1.2; the lane check keeps the narrow shapes above): an `sk-` key whose run holds
+# `-` or `_`, and the YAML, env, log and JSON forms of a refresh token (`refresh_token: v`, `REFRESH_TOKEN=v`,
+# `refresh_token=v`, and `"refresh_token": v`, its escaped form `\"refresh_token\": v` and the single-quoted
+# `'refresh_token': v` of a Python repr or YAML flow mapping, each name in any letter case) with a value of at
+# least 20 characters. All the forms share one value grammar. A quoted value runs from its opening quote to
+# the matching closing quote, across line breaks, with no length cap, and the whole text between them is the
+# value, so the threshold counts every literal character of it and all of it is redacted. A double-quoted value
+# holds no `"`; a single-quoted value holds neither `'` nor `"`; `\"` opens an escaped value and the first `\"`
+# after it closes it, so the value holds no `"`, and every backslash before that close counts as one character,
+# an odd run at the value's end included. So no quoted value runs past a raw `"`, and in serialized JSON none
+# leaves its own string. A quoted value never runs past the end of the text being redacted: one message body, one
+# stored string value, one output. With no matching quote in that text, the unquoted rule applies: the value
+# starts after the opening quote and ends at whitespace, a quote, an escaped quote, `&`, `,` or `;`, and an
+# escaped line break (`\n` or `\r`, the way a JSON writer stores one) ends it too, so a second pass over
+# serialized JSON reads an unquoted value as the first pass did. Every pattern is linear: each quoted opening
+# holds its own quote, so no scan runs past the next opening.
+_REFRESH_NAME = (r"""(?:(?i:refresh_token)[ \t]*[:=][ \t]*|\\?"(?i:refresh_token)\\?"\s*:\s*"""
+                 r"""|'(?i:refresh_token)'\s*:\s*)""")
+_WIDE_TOKEN_SHAPES = (r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{32,}"
+                      r"""|(?P<edq>""" + _REFRESH_NAME + r"""\\")(?:[^"\\]|\\(?!")){20,}(?=\\")"""
+                      r"""|(?P<dq>""" + _REFRESH_NAME + r"""")[^"]{20,}(?=")"""
+                      r"""|(?P<sq>""" + _REFRESH_NAME + r"""')[^'"]{20,}(?=')"""
+                      r"""|(?P<plain>""" + _REFRESH_NAME + r"""(?:\\?["'])?)(?:(?!\\[nr"'])[^\s"'&,;]){20,}""")
+# The named groups that end a field name, so only the value after them is redacted (`refresh` is the lane
+# check's narrow JSON form).
+_FIELD_GROUPS = ("refresh", "edq", "dq", "sq", "plain")
 # The key shapes alone: the lane check judges a changed file's whole content by them. JSON Web Tokens are found
 # by `_jwt_from` rather than a pattern: as a pattern, a long run of `eyJ` with no dot takes quadratic time.
 KEY_RE = re.compile(_KEY_SHAPES)
-_SHAPES = {(True, True): re.compile(_KEY_SHAPES + "|" + _TOKEN_SHAPES), (True, False): KEY_RE,
-           (False, True): re.compile(_TOKEN_SHAPES)}
+_SHAPES = {(True, True, False): re.compile(_KEY_SHAPES + "|" + _TOKEN_SHAPES), (True, False, False): KEY_RE,
+           (False, True, False): re.compile(_TOKEN_SHAPES),
+           (True, True, True): re.compile(_KEY_SHAPES + "|" + _WIDE_TOKEN_SHAPES), (True, False, True): KEY_RE,
+           (False, True, True): re.compile(_WIDE_TOKEN_SHAPES)}
 _JWT_RUN = re.compile(r"[A-Za-z0-9_-]*")
 
 
@@ -57,11 +85,11 @@ def _jwt_from(text: str, pos: int) -> tuple[int, int] | None:
         pos = first
 
 
-def secret_spans(text: str, keys: bool = True, tokens: bool = True):
+def secret_spans(text: str, keys: bool = True, tokens: bool = True, *, wide: bool):
     """Each secret-shaped string in `text`, left to right and not overlapping, as (start, value start, end): the
     value starts after the field name for a `refresh_token`, else at the start. `keys`: the key shapes; `tokens`:
-    the three token shapes."""
-    pattern = _SHAPES[(keys, tokens)]
+    the three token shapes; `wide`: redaction's wider token reading (the lane check passes False)."""
+    pattern = _SHAPES[(keys, tokens, wide)]
     pos, size = 0, len(text)
     found = jwt = None
     found_done, jwt_done = False, not tokens
@@ -75,16 +103,17 @@ def secret_spans(text: str, keys: bool = True, tokens: bool = True):
         if found_done and jwt_done:
             return
         if not found_done and (jwt_done or found.start() <= jwt[0]):
-            refresh = found.groupdict().get("refresh")
-            yield found.start(), found.end("refresh") if refresh is not None else found.start(), found.end()
+            groups = found.groupdict()
+            field = next((name for name in _FIELD_GROUPS if groups.get(name) is not None), None)
+            yield found.start(), found.end(field) if field is not None else found.start(), found.end()
             pos = found.end()
         else:
             yield jwt[0], jwt[0], jwt[1]
             pos = jwt[1]
 
 
-def has_secret(text: str, keys: bool = True, tokens: bool = True) -> bool:
-    return next(secret_spans(text, keys, tokens), None) is not None
+def has_secret(text: str, keys: bool = True, tokens: bool = True, *, wide: bool) -> bool:
+    return next(secret_spans(text, keys, tokens, wide=wide), None) is not None
 
 EXIT_USAGE = 1
 EXIT_HOOK_DENY = 2
@@ -148,13 +177,47 @@ def _configured(key: str):
 def state_root() -> Path:
     root = Path(env("YGG_STATE_ROOT") or _configured("state_root") or
                 Path.home() / ".local" / "state" / "yggdrasil")
+    if _READ_ONLY:
+        if not root.is_dir():
+            raise refuse("the state root " + str(root) + " does not exist; a sandbox-local reader makes no folder")
+        _owner_only(root, 0o700)
+        return root
     root.mkdir(parents=True, exist_ok=True)
     _owner_only(root, 0o700)
     return root
 
 
+# A sandbox-local reader (the lane hooks' `ygg lane-check`, the local push guard) attempts no write at all: no
+# folder made or re-moded, no durable write, no alert, no lock and no git config written; the next trusted
+# command does those (v1.1.2). Every write helper below refuses in this mode, so a reader path that reaches
+# one fails closed with a plain refusal.
+_READ_ONLY = False
+
+
+def set_read_only() -> None:
+    global _READ_ONLY
+    _READ_ONLY = True
+
+
+def read_only() -> bool:
+    return _READ_ONLY
+
+
+def _no_write(what) -> YggError:
+    return refuse("a sandbox-local reader writes nothing: " + str(what))
+
+
 def _owner_only(path: Path, mode: int) -> None:
-    """Set a folder or file Yggdrasil keeps private to `mode`; refuse when that cannot be done."""
+    """Set a folder or file Yggdrasil keeps private to `mode`; refuse when that cannot be done. A sandbox-local
+    reader changes nothing: it refuses a missing path, or one that group or others can write."""
+    if _READ_ONLY:
+        try:
+            current = os.stat(path).st_mode
+        except OSError as error:
+            raise refuse(str(path) + " cannot be read: " + (error.strerror or str(error)))
+        if current & 0o022:
+            raise refuse(str(path) + " is writable by group or others; a sandbox-local reader does not change it")
+        return
     try:
         if os.stat(path).st_mode & 0o777 != mode:
             os.chmod(path, mode)
@@ -220,6 +283,8 @@ def ensure_dir(path: Path) -> Path:
         if probe.parent == probe:
             break
         probe = probe.parent
+    if missing and _READ_ONLY:
+        raise _no_write(path)
     for directory in reversed(missing):
         try:
             directory.mkdir()
@@ -229,16 +294,19 @@ def ensure_dir(path: Path) -> Path:
     return path
 
 
-def atomic_write(path: Path, text: str, mode: int | None = None) -> None:
+def atomic_write(path: Path, text: str, mode: int | None = None, *, verbatim: bool = False) -> None:
     """Durable replace: the file (with `mode`, if given) is flushed before the rename and the directory after
-    it; the write counts as done only once both are synced (I13)."""
+    it; the write counts as done only once both are synced (I13). `verbatim` skips redaction, for a caller that
+    has already checked what it changed and must keep every other stored value as it was (v1.1.2)."""
     path = Path(path)
+    if _READ_ONLY:
+        raise _no_write(path)
     ensure_dir(path.parent)
     descriptor, temporary = tempfile.mkstemp(prefix="." + path.name + ".", dir=path.parent)
     try:
         with os.fdopen(descriptor, "w") as handle:
             # Every durable write passes through redaction, whichever command produced the text.
-            handle.write(redact(text))
+            handle.write(text if verbatim else redact(text))
             handle.flush()
             if mode is not None:
                 os.fchmod(handle.fileno(), mode)
@@ -302,12 +370,16 @@ def read_json(path: Path, default=None):
 
 
 def write_json(path: Path, data) -> None:
-    atomic_write(path, json.dumps(data, indent=2, sort_keys=False) + "\n")
+    # `json_text` redacted every string on its own; a second, plain-text pass over the serialized form could
+    # read across JSON escapes and break the structure, so the text is written as serialized.
+    atomic_write(path, json_text(data, indent=2, sort_keys=False) + "\n", verbatim=True)
 
 
 def append_line(path: Path, data) -> None:
     """Durable append: the line is flushed, and so is the directory when the file is new (I13)."""
     path = Path(path)
+    if _READ_ONLY:
+        raise _no_write(path)
     ensure_dir(path.parent)
     created = not path.exists()
     # Logs are owner-only (created 0600, tightened if older), and redacted like every durable write.
@@ -315,7 +387,7 @@ def append_line(path: Path, data) -> None:
     with os.fdopen(descriptor, "a") as handle:
         if os.fstat(handle.fileno()).st_mode & 0o777 != 0o600:
             os.fchmod(handle.fileno(), 0o600)
-        handle.write(redact(json.dumps(data)) + "\n")
+        handle.write(json_text(data) + "\n")
         handle.flush()
         os.fsync(handle.fileno())
     if created:
@@ -369,6 +441,8 @@ def locked(name: str = "journal", timeout: float | None = None):
     be acquired while it is held. Lock files are created once and never truncated or removed, so the flock
     inode stays stable. With `timeout`, a lock still held by another process after that many seconds raises
     `LockTimeout` instead of waiting on."""
+    if _READ_ONLY:
+        raise _no_write("the " + name + " lock")
     depths, files = _held()
     if depths.get(RECEIPT_LOCK) and name != RECEIPT_LOCK:
         raise RuntimeError("lock order: '" + name + "' acquired while the receipt lock is held")
@@ -424,10 +498,65 @@ def check_id(value: str, what: str = "identifier", *, allow_reserved: bool = Fal
     return value
 
 
+def _redact_value(value: str, field=None) -> str:
+    """One stored string, redacted on its own; the value of a `refresh_token` field (any case) of at least 20
+    characters is redacted whole. Repeated until nothing changes, as `redact` is, so a second pass over the
+    result changes nothing."""
+    while True:
+        if isinstance(field, str) and field.lower() == "refresh_token" and len(value) >= 20:
+            once = "[REDACTED]"
+        else:
+            once = redact(value)
+        if once == value:
+            return value
+        value = once
+
+
+def redact_data(value, field=None, _memo=None):
+    """A copy of JSON-shaped data with each string (keys included) redacted on its own, for a writer that
+    serializes after redacting (v1.1.2). Each mapping and list is copied once (a memo by identity, as `deepcopy`
+    keeps): data loaded from YAML may share one object in several places or hold itself, and the copy keeps that
+    shape, so the YAML dump writes the same anchor and alias and a recursive value is copied without end."""
+    if isinstance(value, (dict, list, tuple)):
+        memo = {} if _memo is None else _memo
+        if id(value) in memo:
+            return memo[id(value)]
+        if isinstance(value, dict):
+            copy = memo[id(value)] = {}
+            for k, v in value.items():
+                copy[redact(k) if isinstance(k, str) else k] = redact_data(v, k, memo)
+        else:
+            copy = memo[id(value)] = []
+            copy.extend(redact_data(v, None, memo) for v in value)
+        return copy
+    if isinstance(value, str):
+        return _redact_value(value, field)
+    return value
+
+
+def json_text(data, **options) -> str:
+    """`data` as JSON text, each string value redacted on its own before it is serialized (v1.1.2), for a
+    writer that holds the data; `options` go to `json.dumps`."""
+    return json.dumps(redact_data(data), **options)
+
+
 def redact(text: str) -> str:
+    """Secret-shaped strings in `text` replaced, reading it as plain text (a writer that holds the data uses
+    `redact_data`, one string value at a time). The pass is repeated until nothing changes, so redacting the
+    result again changes nothing: a short `refresh_token` value that holds a key comes out of the first pass
+    longer (the marker is longer than some key prefixes) and is then hidden whole. It ends: every replacement
+    removes a character that is not part of a marker, or shortens the text."""
     text = text or ""
+    while True:
+        once = _redact_once(text)
+        if once == text:
+            return text
+        text = once
+
+
+def _redact_once(text: str) -> str:
     parts, last = [], 0
-    for _start, value, end in secret_spans(text):
+    for _start, value, end in secret_spans(text, wide=True):
         parts += [text[last:value], "[REDACTED]"]
         last = end
     return "".join(parts) + text[last:]
@@ -550,6 +679,45 @@ def pid_alive(pid) -> bool:
     return bool(status) and not status.startswith("Z")
 
 
+def pid_state(pid) -> bool | None:
+    """True when the pid is alive, False when it has certainly exited (or is no pid), and None when liveness
+    can't be observed: a failed signal check, a `ps` that can't run or answers nothing while the pid still
+    exists. Only a known exit is False, so a failed observation never reads as an exited process."""
+    if not isinstance(pid, int) or pid <= 1:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return None
+    try:
+        waited, _ = os.waitpid(pid, os.WNOHANG)
+        if waited == pid:
+            return False
+    except ChildProcessError:
+        pass
+    except OSError:
+        return None
+    import subprocess
+    try:
+        result = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    status = result.stdout.strip()
+    if status:
+        return not status.startswith("Z")
+    try:
+        os.kill(pid, 0)  # ps answered nothing: only a pid that is gone now counts as exited
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return None
+    return None
+
+
 # A process's start identity is its start time as an epoch from the kernel, written `s:<seconds>.<micro>`
 # (`s:<seconds>` when only whole seconds are known), so no reader's timezone or locale can change it. Older
 # receipts hold `ps -o lstart` text, which is read as UTC (the conductor's zone) or as local time, whole
@@ -617,6 +785,16 @@ def _system_zone():
         return None
 
 
+def start_seconds(text) -> float | None:
+    """The seconds of a `s:` identity's number, or None when they aren't a finite, non-negative number."""
+    import math
+    try:
+        value = float(str(text))
+    except (ValueError, OverflowError):
+        return None
+    return value if math.isfinite(value) and value >= 0 else None
+
+
 def start_epochs(text: str, zones=("UTC", "local", "system")) -> set:
     """Whole-second epochs a start time may denote: a `s:` identity has one; `ps -o lstart` text has one per
     zone it may have been written in (UTC, this process's local zone, the machine's zone)."""
@@ -624,10 +802,8 @@ def start_epochs(text: str, zones=("UTC", "local", "system")) -> set:
     import time
     text = " ".join(str(text or "").split())
     if text.startswith("s:"):
-        try:
-            return {int(float(text[2:]))}
-        except ValueError:
-            return set()
+        seconds = start_seconds(text[2:])
+        return set() if seconds is None else {int(seconds)}
     try:
         parsed = time.strptime(text, LSTART)
     except ValueError:
@@ -653,10 +829,7 @@ def start_epoch(text: str):
     """The epoch of a start identity (seconds, with microseconds when known), or of lstart text read as UTC."""
     text = " ".join(str(text or "").split())
     if text.startswith("s:"):
-        try:
-            return float(text[2:])
-        except ValueError:
-            return None
+        return start_seconds(text[2:])
     epochs = start_epochs(text, zones=("UTC",))
     return min(epochs) if epochs else None
 
@@ -677,14 +850,14 @@ def start_match(recorded, actual) -> str | None:
             return "exact"
         if "." in mine and "." in theirs:
             return None  # both exact and different
-        try:
-            return "exact" if int(float(mine)) == int(float(theirs)) else None
-        except ValueError:
+        mine, theirs = start_seconds(mine), start_seconds(theirs)
+        if mine is None or theirs is None:
             return None
-    try:
-        return "ambiguous" if int(float(actual[2:])) in start_epochs(recorded) else None
-    except ValueError:
+        return "exact" if int(mine) == int(theirs) else None
+    seconds = start_seconds(actual[2:])
+    if seconds is None:
         return None
+    return "ambiguous" if int(seconds) in start_epochs(recorded) else None
 
 
 def start_matches(recorded, actual) -> bool:
@@ -752,7 +925,7 @@ def write_free(on: bool = True) -> None:
 
 
 def is_write_free() -> bool:
-    return bool(_WRITE_FREE.get("on")) or bool(os.environ.get("YGG_RELAY"))
+    return bool(_WRITE_FREE.get("on")) or bool(os.environ.get("YGG_RELAY")) or _READ_ONLY
 
 
 def existing_global_config() -> str:
@@ -820,6 +993,47 @@ def trusted_git(*args, check: bool = False, home_objects: str | None = None):
                           env=git_env(home_objects=home_objects))
 
 
+OBJECT_FORMATS = ("sha1", "sha256")
+ID_LENGTHS = {"sha1": 40, "sha256": 64}
+
+
+def object_format(repo) -> str:
+    """The repository's object format, `sha1` or `sha256`, read from its own config so any git from 2.26 can
+    answer: no `extensions.objectformat` means sha1, and sha256 counts only in a version 1 repository (git
+    itself refuses a version 0 repository that names it). A config git can't read, more than one value, or a
+    format Yggdrasil doesn't know is a refusal: no check goes ahead on a guessed format."""
+    found = trusted_git("-C", repo, "config", "--local", "--get-regexp",
+                        r"^(extensions\.objectformat|core\.repositoryformatversion)$")
+    if found.returncode not in (0, 1) or (found.returncode == 1 and found.stdout.strip()):
+        raise refuse("git couldn't read the object format of " + str(repo))
+    values: dict = {}
+    for line in found.stdout.splitlines():
+        key, _, value = line.partition(" ")
+        values.setdefault(key, []).append(value.strip())
+    formats = values.get("extensions.objectformat", [])
+    if not formats:
+        return "sha1"
+    if len(formats) != 1 or formats[0] not in OBJECT_FORMATS or \
+            (formats[0] == "sha256" and values.get("core.repositoryformatversion") != ["1"]):
+        raise refuse("git couldn't read the object format of " + str(repo))
+    return formats[0]
+
+
+def zero_id(repo) -> str:
+    """The all-zero object id git uses for a missing ref in the repository's format (pre-push and
+    reference-transaction lines)."""
+    return "0" * ID_LENGTHS[object_format(repo)]
+
+
+def blob_id(data: bytes, fmt: str) -> str:
+    """Git's blob id of the bytes in the repository's object format (the same id the index and trees hold). The
+    format is always named; one Yggdrasil doesn't know is an error."""
+    import hashlib
+    if fmt not in OBJECT_FORMATS:
+        raise ValueError("unknown object format: " + str(fmt))
+    return hashlib.new(fmt, b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest()
+
+
 # The only repository, worktree and global config keys Yggdrasil's own git calls accept. Anything else,
 # including every include, refuses the operation, so no repository setting can name a program for git to run.
 # core.hooksPath and core.fsmonitor are allowed because GIT_SAFETY forces both off for Yggdrasil's own calls
@@ -842,7 +1056,9 @@ ALLOWED_KEY = re.compile(r"^(user\.(name|email)"
                          r"|lfs\.repositoryformatversion)$")
 # Keys allowed only with these values (AC-33, AC-41): what Yggdrasil writes into a lane's worktree
 # config so agent git never waits on GPG or an editor, and an fsmonitor that is off.
-EXACT_VALUES = {"commit.gpgsign": ("false",), "core.editor": ("true",), "sequence.editor": ("true",)}
+EXACT_VALUES = {"commit.gpgsign": ("false",), "core.editor": ("true",), "sequence.editor": ("true",),
+                # A repository's object format: SHA-1 and SHA-256 homes are both supported.
+                "extensions.objectformat": ("sha1", "sha256")}
 AGENT_EXACT_VALUES = dict(EXACT_VALUES, **{"core.fsmonitor": ("false", "no", "off", "0")})
 # The standard Git LFS filter is the one helper allowed, by exact value.
 LFS_FILTER = {"filter.lfs.clean": "git-lfs clean -- %f", "filter.lfs.smudge": "git-lfs smudge -- %f",

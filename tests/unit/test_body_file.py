@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 from test_guard_reads_and_hook_skips import _pretool, agent  # noqa: F401  (shared fixture)
-from test_round2 import clear_caches, world  # noqa: F401  (shared fixture)
+from test_fixes_02 import clear_caches, world  # noqa: F401  (shared fixture)
 
 from yggdrasil import util
 

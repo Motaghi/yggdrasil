@@ -604,7 +604,7 @@ def owed_retries(node_id: str) -> int:
 
 
 def tick_limits() -> tuple[str, int, float]:
-    """Ruling D4: the per-tick launch cap type and both limits come from configuration."""
+    """The per-tick launch cap type and both limits come from configuration."""
     return (str(config.get("tick_cap", "both")), int(config.get("max_launches_per_tick", 5)),
             float(config.get("tick_budget_seconds", 240)))
 
@@ -737,7 +737,7 @@ def tick() -> dict:
     from . import events
     events.tick()
     from . import clones
-    clones.sweep_test_clones()  # v1.1.1: test clones of settled activations are removed (invariant T rule 3)
+    clones.sweep_test_clones()  # v1.1.1: test clones of settled activations are removed, without following links
     seams.run_steps(BEFORE_LAUNCH_STEPS)
     from . import cancel
     cancel.step()  # A11.1 AC-13: one ygg-cancel-interrupted alert per interrupted cancel

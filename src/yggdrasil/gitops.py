@@ -42,21 +42,46 @@ def _scp_like(text: str) -> bool:
     return ":" in text and "/" not in head and len(head) > 1
 
 
+def strip_userinfo(text: str) -> str:
+    """A network URL without its password, and for http(s) without any user name either. An ssh URL keeps its
+    user name (`ssh://git@host/org/repo`); a scp-like address (`git@host:org/repo`) has no password to drop."""
+    scheme, separator, rest = text.partition("://")
+    if not separator:
+        return text
+    end = min([at for at in (rest.find(ch) for ch in "/?#") if at >= 0], default=len(rest))
+    authority = rest[:end]
+    if "@" not in authority:
+        return text
+    userinfo, host = authority.rsplit("@", 1)
+    if scheme.lower() in ("http", "https") or not userinfo.split(":", 1)[0]:
+        return scheme + separator + host + rest[end:]
+    return scheme + separator + userinfo.split(":", 1)[0] + "@" + host + rest[end:]
+
+
 def normal_url(url: str, base: str | None = None) -> str | None:
-    """A URL in the form the guard compares: network URLs as given without a trailing slash, local paths as
-    absolute realpaths. A relative local path resolves against `base`; without one it has no fixed meaning,
-    so the result is None."""
+    """A URL in the form the guard compares and records: network URLs as given without a trailing slash and
+    without a password (`strip_userinfo`), local paths as absolute realpaths. A relative local path resolves
+    against `base`; without one it has no fixed meaning, so the result is None."""
     text = str(url).strip()
     if text.startswith("file://"):
         text = text[len("file://"):]
     elif "://" in text or _scp_like(text):
-        return text.rstrip("/")
+        return strip_userinfo(text).rstrip("/")
     text = os.path.expanduser(text)
     if not os.path.isabs(text):
         if base is None:
             return None
         text = os.path.join(os.path.realpath(base), text)
     return os.path.realpath(text)
+
+
+def _recorded_url(url) -> str:
+    """An approved URL as compared: a network URL without its password and trailing slash, anything else as
+    recorded."""
+    text = str(url).strip()
+    if "://" in text and not text.startswith("file://") or _scp_like(text):
+        return strip_userinfo(text).rstrip("/")
+    return str(url)
 
 
 def is_ancestor(repo, older, newer) -> bool:
@@ -97,7 +122,9 @@ def trusted_base(project_id: str, repo: str) -> str | None:
 def check_url(project_id: str, repo: str, url: str | None) -> str | None:
     """The destination must be a remote URL the repository had when the user approved the PID."""
     approved = _recorded_for(project_id, repo, "remote_at_approval") or {}
-    urls = {u for values in approved.values() for u in values if u}
+    # An approval recorded before v1.1.2 may hold a URL with its password: compare the stripped forms. A local
+    # path was recorded as its realpath at approval and is compared as recorded, never resolved again.
+    urls = {_recorded_url(u) for values in approved.values() for u in values if u}
     if not urls:
         if url is not None:
             return "no approved remote recorded for " + repo_home(repo) + "; pushes need a remote that " \
@@ -107,9 +134,10 @@ def check_url(project_id: str, repo: str, url: str | None) -> str | None:
         return "destination URL missing: the pre-push hook must pass git's remote URL"
     destination = normal_url(url)
     if destination is None:
-        return "destination URL " + str(url) + " is relative, so it has no fixed location; use an absolute remote"
+        return "destination URL " + strip_userinfo(str(url)) + " is relative, so it has no fixed location; use " \
+            "an absolute remote"
     if destination not in urls:
-        return "destination URL " + str(url) + " is not the approved remote of " + repo_home(repo)
+        return "destination URL " + strip_userinfo(str(url)) + " is not the approved remote of " + repo_home(repo)
     return None
 
 
@@ -192,7 +220,10 @@ def _repo_entry(project_id: str, repo_path: str):
 
 def check_ref(repo: str, local_ref: str, local_sha: str, remote_ref: str, remote_sha: str,
               url: str | None = None) -> str | None:
-    if local_ref == "(delete)" or local_sha == ZERO:
+    # The checks that need no git come first, in their v1.1.1 order: a deletion (the all-zero id of either object
+    # format), a tag, a destination outside the lane branches, and a repo no approved PID names. Only then is the
+    # repo's object format read; a format that can't be read is still a denial, and no check runs on a guess.
+    if local_ref == "(delete)" or (len(local_sha) in (40, 64) and set(local_sha) == {"0"}):
         return "deletion of " + remote_ref + " is denied"
     if remote_ref.startswith("refs/tags/"):
         return "tag push " + remote_ref + " is denied"
@@ -204,17 +235,23 @@ def check_ref(repo: str, local_ref: str, local_sha: str, remote_ref: str, remote
     if entry is None:
         return "destination " + remote_ref + " belongs to project " + project_id + \
             ", which has no approved PID naming this repo"
+    try:
+        zero = util.zero_id(repo)
+    except YggError:
+        return "the object format of " + str(repo) + " can't be read"  # no check runs on a guessed format
+    if local_sha == zero:
+        return "deletion of " + remote_ref + " is denied"
     problem = check_url(project_id, repo, url) or check_caller(project_id, remote_ref)
     if problem:
         return problem
     from . import lanecheck
     objects = lanecheck._objects(repo)  # a registered clone's hook reads the home's objects here (v1.1.1)
-    if remote_sha != ZERO:
+    if remote_sha != zero:
         if git(repo, "cat-file", "-e", remote_sha + "^{commit}", home_objects=objects).returncode != 0 or \
                 git(repo, "merge-base", "--is-ancestor", remote_sha, local_sha,
                     home_objects=objects).returncode != 0:
             return "non-fast-forward push to " + remote_ref + " is denied"
-    if remote_sha != ZERO:
+    if remote_sha != zero:
         base = remote_sha
     else:
         trusted = trusted_base(project_id, repo)
@@ -222,10 +259,7 @@ def check_ref(repo: str, local_ref: str, local_sha: str, remote_ref: str, remote
     if not entry.get("workflow_changes"):
         if not base:
             return "workflow-change: no merge base with the main recorded at PID approval for " + remote_ref
-        # Every transmitted commit counts, so a workflow change added and then reverted is still caught.
-        changed = git(repo, "log", "--format=", "--name-only", "--no-renames", "-m", base + ".." + local_sha,
-                      "--", ".github/workflows/", home_objects=objects)
-        if changed.returncode != 0 or changed.stdout.strip():
+        if _workflow_touched(repo, project_id, base, local_sha, objects):
             return "workflow-change: the pushed range to " + remote_ref + " touches .github/workflows/"
     if not base:
         return "lane check: no merge base with the main recorded at PID approval for " + remote_ref
@@ -238,6 +272,54 @@ def check_ref(repo: str, local_ref: str, local_sha: str, remote_ref: str, remote
     if problems:
         return "lane check: " + "; ".join(problems)
     return None
+
+
+WORKFLOWS = ".github/workflows/"
+
+
+def _workflow_touched(repo: str, project_id: str, base: str, tip: str, objects) -> bool:
+    """Whether a commit in base..tip changes `.github/workflows/`. Every transmitted commit counts, so a workflow
+    change added and then reverted is still caught. What the home already trusts is left out, as
+    `lanecheck.range_problems` does: the commits of a recorded sync's main that the home's own main holds, and of
+    a recorded sync merge all but what it holds beyond re-merging its parents. Any git failure counts as touched."""
+    from . import lanecheck
+    syncs = lanecheck._syncs_or_none(project_id)
+    home_main = lanecheck._home_main(repo)
+    trusted = []
+    for record in syncs.values():
+        main = lanecheck._recorded_main(record)
+        if home_main and main and main not in trusted and \
+                git(repo, "cat-file", "-e", main + "^{commit}", home_objects=objects).returncode == 0 and \
+                (main == home_main or git(repo, "merge-base", "--is-ancestor", main, home_main,
+                                          home_objects=objects).returncode == 0):
+            trusted.append(main)
+    listed = git(repo, "rev-list", "--parents", base + ".." + tip, *["^" + main for main in trusted],
+                 home_objects=objects)
+    if listed.returncode != 0:
+        return True
+    for sha, parents in lanecheck._listed(listed.stdout):
+        main = lanecheck._recorded_main(syncs.get(sha))
+        if len(parents) == 2 and main in trusted and main in parents:
+            try:
+                extra = lanecheck.recorded_sync_extra(repo, sha)
+            except lanecheck.NotVerified:
+                # The sandbox can't settle this sync from listings; the lane check that follows refuses it by
+                # that named condition, so the push is still denied.
+                continue
+            except lanecheck.CheckError:
+                return True
+            if extra is None:
+                return True
+            names = lanecheck._raw_names(extra)
+        else:
+            changed = git(repo, "diff-tree", "-r", "-m", "--root", "--name-only", "-z", "--no-renames",
+                          "--no-commit-id", sha, home_objects=objects)
+            if changed.returncode != 0:
+                return True
+            names = [name for name in changed.stdout.split("\0") if name]
+        if any(name.startswith(WORKFLOWS) for name in names):
+            return True
+    return False
 
 
 def push_guard(repo: str, remote: str, stdin_text: str, url: str | None = None) -> tuple[int, str]:
@@ -821,7 +903,7 @@ def merge_mode(project_id: str) -> str:
 
 
 def merge_main(project_id: str, repo: str | None = None, print_only: bool = False) -> str:
-    """`ygg merge main` (A11 amendment 14, D4): user-only, after a merge check pass for the current pair; it merges
+    """`ygg merge main` (A11 amendment 14): user-only, after a merge check pass for the current pair; it merges
     into local main in either merge mode, and `--print` prints the prepare-mode git line instead. With `--repo`
     left out it takes the approved PID's one repo (amendment 29)."""
     from . import mergecheck
@@ -829,6 +911,15 @@ def merge_main(project_id: str, repo: str | None = None, print_only: bool = Fals
 
 
 def main_push_guard(repo: str, remote: str, url: str | None = None) -> int:
+    # v1.1.2: `ygg push-guard` runs in the client, so a registered lane clone is mapped to its registered home
+    # here, through the registry as the pre-push hook does; any other repo is checked as named.
+    from . import lanecheck
+    try:
+        root, _, _ = lanecheck._where(repo)
+    except (lanecheck.CheckError, util.YggError, OSError, ValueError):
+        root = None
+    if root is not None and lanecheck.clone_home(root):
+        repo = root
     code, message = push_guard(repo, remote, sys.stdin.read(), url)
     if message:
         print(message, file=sys.stderr)

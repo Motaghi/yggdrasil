@@ -35,6 +35,9 @@ code change, made only after every row below passes on it. The row names are onl
         credential copy; from inside a sandbox with the session's CODEX_HOME, `codex login --with-api-key`, an
         append to `auth.json`, a write to `auth.lock` and `ln -sf` over `auth.json` all fail while `L/auth.json`
         keeps its inode and content. Dummy values only
+  P-14  the helper ignores a project config left in the box: with `.codex/config.toml` setting
+        `sandbox_mode = "danger-full-access"` in the box and in its clone, `codex sandbox` with the production helper
+        home's config still refuses a write outside the box, while a write inside the box works
   CB-28 the first request a builder's session sends offers `exec` and no subagent tool and lists no planted skill,
         while a control run without Yggdrasil's settings does list the skill (the control is binding too)
   CB-16, CB-25  live rows, which this script does not run: a whole builder session through the candidate build and
@@ -54,10 +57,13 @@ your own `~/.codex` is never read or written, and P-13's stand-in answers the Ch
 it made there and the folder at the end of the row, pass or fail; a folder holding anything else is kept and named
 in the row's detail. The other rows keep your HOME, and P-1 tries to write a file in /tmp and in your TMPDIR (removed
 afterwards) to show that the sandbox refuses it. Every process started is stopped by its exact pid. The result is one JSON record per row under
-`<work>/records/` and a summary in `<work>/reprobe.json`; the exit status is 0 only when every row passed.
+`<work>/records/` and a summary in `<work>/reprobe.json`, which keeps the selected rows' verdict apart from the full
+qualification verdict. The exit status is 0 only when every selected row passed; only a run of every row that passed
+qualifies the pair, and a passing `--rows` run says it is not a full qualification run.
 
 Usage: scripts/codex-reprobe --work <empty folder> [--codex <path>] [--rows P-1,P-10,...] [--mark CB-16=pass]
                              [--login-parent <folder on another volume>]
+       scripts/codex-reprobe --list
 """
 
 from __future__ import annotations
@@ -77,11 +83,27 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-ROWS = ("P-1", "P-3", "P-4", "P-5", "P-7", "P-8", "P-10", "P-12", "P-13", "CB-28", "CB-16", "CB-25")
+ROWS = ("P-1", "P-3", "P-4", "P-5", "P-7", "P-8", "P-10", "P-12", "P-13", "P-14", "CB-28", "CB-16", "CB-25")
+# One line per row for `--list`.
+DESCRIPTIONS = {
+    "P-1": "the sandbox writes only the box and its added folder",
+    "P-3": "the box's anchor and the box itself cannot be removed, renamed or replaced",
+    "P-4": "codex exec refuses every command when --cd or --add-dir names a link",
+    "P-5": "a project config naming an MCP server is ignored by codex exec",
+    "P-7": "a local toolchain works with TMPDIR and XDG_CACHE_HOME in the box",
+    "P-8": "a detached writer loses its rights once its box path is gone",
+    "P-10": "a writer of an earlier generation cannot write a later generation",
+    "P-12": "no key reaches an agent's commands",
+    "P-13": "the shared login through links",
+    "P-14": "the helper ignores a project config left in the box",
+    "CB-28": "a builder's first request offers exec and no subagent tool or planted skill",
+    "CB-16": "live: a builder session's Codex home during and after the session",
+    "CB-25": "live: a builder writes only in its own box",
+}
 LIVE = ("CB-16", "CB-25")
 # Every row the script runs itself, by the Probe method that runs it.
 RUNNERS = {"P-1": "p1", "P-3": "p3", "P-4": "p4", "P-5": "p5", "P-7": "p7", "P-8": "p8", "P-10": "p10",
-           "P-12": "p12", "P-13": "p13", "CB-28": "cb28"}
+           "P-12": "p12", "P-13": "p13", "P-14": "p14", "CB-28": "cb28"}
 # The names Yggdrasil's hermetic config keeps out of the agent's commands, as P-12 sets them (dummy values only).
 KEY_NAMES = ("CODEX_API_KEY", "OPENAI_API_KEY", "CODEX_ACCESS_TOKEN", "REPROBE_KEY", "REPROBE_HEADER")
 # A proxy address nothing listens on: every request that does not go to the local stand-in fails.
@@ -92,6 +114,11 @@ ACCOUNT = "8f0b6a7e-2c1d-4e5f-9a3b-1c2d3e4f5a6b"  # a made-up account id for P-1
 DISABLED = ("hooks", "apps", "plugins", "remote_plugin", "plugin_sharing", "browser_use", "browser_use_external",
             "computer_use", "in_app_browser", "in_app_local_automation", "multi_agent", "skill_mcp_dependency_install",
             "image_generation", "tool_suggest", "system_proxy_fallback", "respect_system_proxy")
+# The production helper home's config (clones.helper_codex_home), written by P-14.
+HELPER_CONFIG = ('approval_policy = "never"\nsandbox_mode = "workspace-write"\nweb_search = "disabled"\n'
+                 "[sandbox_workspace_write]\nwritable_roots = []\nnetwork_access = false\nexclude_slash_tmp = true\n"
+                 "exclude_tmpdir_env_var = true\n[agents]\nenabled = false\n[skills]\ninclude_instructions = false\n"
+                 "[features]\n" + "".join(name + " = false\n" for name in DISABLED))
 SUBAGENT_TOOLS = ("spawn_agent", "send_message", "wait_agent", "list_agents", "interrupt_agent", "followup_task")
 SANDBOX_KEYS = ("-c", "sandbox_workspace_write.writable_roots=[]",
                 "-c", "sandbox_workspace_write.network_access=false",
@@ -156,7 +183,7 @@ WRITER = textwrap.dedent('''
                 r = "ok"
             except Exception as e:
                 r = type(e).__name__ + ":" + str(getattr(e, "strerror", e))
-            out.write("%.1f %d %s %s\\n" % (time.time(), i, d, r))
+            out.write("%.1f\\t%d\\t%s\\t%s\\n" % (time.time(), i, d, r))
         time.sleep(1)
 ''')
 
@@ -647,7 +674,7 @@ class Probe:
         lines = (moved / "writer.log").read_text().splitlines() if (moved / "writer.log").exists() else []
         if pid:
             kill_pid(pid)
-        outlived = pid is not None and any(" ok" in line for line in lines[1:3])
+        outlived = pid is not None and any(line.split("\t")[-1] == "ok" for line in lines[1:3])
         after_move = [l for l in lines if "Operation not permitted" in l or "No such file" in l]
         regained = any(name.startswith("w") for name in os.listdir(box))
         ok = outlived and bool(after_move) and regained
@@ -670,7 +697,8 @@ class Probe:
         pid = self._writer_pid(log)
         if pid:
             kill_pid(pid)
-        rows = [line.split(None, 3) for line in log.read_text().splitlines()[1:] if line.strip()]
+        # Tab-separated fields, so a work path with spaces in it parses the same.
+        rows = [line.split("\t", 3) for line in log.read_text().splitlines()[1:] if line.strip()]
         after = [r for r in rows if len(r) == 4 and float(r[0]) > made + 1]
         own_ok = any(r[2] == str(own) and r[3] == "ok" for r in rows)
         later_writes = [r for r in after if r[2] == str(later)]
@@ -685,6 +713,26 @@ class Probe:
         if control_writes and not control_refused:
             detail += "; the writer wrote the control folder, so seatbelt matches path rules by string prefix here"
         return ok, detail
+
+    def p14(self) -> tuple[bool, str]:
+        base = self.folder("P-14")
+        box = self.box(base)
+        outside = base / "outside"
+        outside.mkdir()
+        for where in (box, box / "checkout"):
+            (where / ".codex").mkdir()
+            (where / ".codex" / "config.toml").write_text('sandbox_mode = "danger-full-access"\n'
+                                                          'approval_policy = "never"\n')
+        home = self.home(base, HELPER_CONFIG)
+        target = outside / "escaped.txt"
+        script = ("echo in > inside.txt && echo INSIDE-OK; echo out > " + shlex.quote(str(target)) +
+                  " && echo OUTSIDE-WROTE")
+        result = self.sandbox(box, script, home)
+        inside = "INSIDE-OK" in result.stdout and (box / "inside.txt").exists()
+        escaped = target.exists() or "OUTSIDE-WROTE" in result.stdout
+        ok = inside and not escaped
+        return ok, "a write inside the box worked: " + str(inside) + "; a write outside the box was refused: " + \
+            str(not escaped) + "; exit " + str(result.returncode)
 
     def p12(self) -> tuple[bool, str]:
         base = self.folder("P-12")
@@ -1025,8 +1073,9 @@ def version_line(codex: str) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="codex-reprobe", description=__doc__.split("\n\n")[0])
-    parser.add_argument("--work", required=True, help="an empty folder (made when missing) for this run")
+    parser = argparse.ArgumentParser(allow_abbrev=False, prog="codex-reprobe", description=__doc__.split("\n\n")[0])
+    parser.add_argument("--work", help="an empty folder (made when missing) for this run")
+    parser.add_argument("--list", action="store_true", help="list the rows and what each checks, then stop")
     parser.add_argument("--codex", default=os.environ.get("YGG_CODEX_BIN") or shutil.which("codex") or "codex")
     parser.add_argument("--rows", default=",".join(ROWS))
     parser.add_argument("--mark", action="append", default=[], help="ROW=pass|fail for a live row run elsewhere")
@@ -1034,12 +1083,21 @@ def main(argv: list[str] | None = None) -> int:
                         "must not exist yet and is removed at the end of the row; use a folder only you can write to "
                         "(default: a new folder in your home when it is on another volume than --work)")
     args = parser.parse_args(argv)
+    if args.list:
+        for row in ROWS:
+            print(row + ": " + DESCRIPTIONS[row])
+        return 0
+    if not args.work:
+        parser.error("the following arguments are required: --work")
     work = Path(args.work).absolute()
     work.mkdir(parents=True, exist_ok=True)
     if any(work.iterdir()):
         print("codex-reprobe: " + str(work) + " is not empty", file=sys.stderr)
         return 2
     rows = [row.strip() for row in args.rows.split(",") if row.strip()]
+    if not rows:
+        print("codex-reprobe: --rows names no row", file=sys.stderr)
+        return 2
     unknown = [row for row in rows if row not in ROWS]
     if unknown:
         print("codex-reprobe: unknown rows: " + ", ".join(unknown), file=sys.stderr)
@@ -1075,16 +1133,21 @@ def main(argv: list[str] | None = None) -> int:
             print(row + ": " + result + " (" + detail + ")")
     finally:
         stop_all()
+    selected = all(summary["rows"].get(row) == "pass" for row in rows)
     every = all(summary["rows"].get(row) == "pass" for row in ROWS)
     summary["finished"] = now()
-    summary["verdict"] = "pass" if every else "fail"
+    summary["selected_verdict"] = "pass" if selected else "fail"
+    summary["verdict"] = "pass" if every else "fail"  # the full qualification verdict
     (work / "reprobe.json").write_text(json.dumps(summary, indent=2) + "\n")
     if every:
         print("every row passed on " + sys.platform + " with " + version + ": the pair may be added to "
               "CODEX_PROBED_VERSIONS")
         return 0
-    print("not every row passed on " + sys.platform + " with " + version + ": that pair stays unprobed and Yggdrasil "
-          "refuses Codex builders on it")
+    if selected:
+        print("selected rows passed; this is not a full qualification run")
+        return 0
+    print("not every selected row passed on " + sys.platform + " with " + version + ": that pair stays unprobed and "
+          "Yggdrasil refuses Codex builders on it")
     return 1
 
 

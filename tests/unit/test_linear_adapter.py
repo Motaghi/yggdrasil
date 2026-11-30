@@ -5,7 +5,7 @@ import json
 import pytest
 
 from yggdrasil import util
-from test_round2 import clear_caches, world  # noqa: F401  (shared fixture)
+from test_fixes_02 import clear_caches, world  # noqa: F401  (shared fixture)
 
 JOURNAL = "initiatives/alpha/documents/journal.md"
 COUNTERS = "_ygg/counters.json"
@@ -107,7 +107,7 @@ def test_the_synced_revision_is_recorded_only_after_the_cache_file(linear, monke
     monkeypatch.setattr(tracker, "root", lambda: adapter.cache_root())
     monkeypatch.setattr(adapter, "push", lambda relative, text: {"updated:doc-1": "t1"})  # Linear committed
 
-    def crash(path, text, mode=None):
+    def crash(path, text, mode=None, **kwargs):
         raise OSError("disk gone")
     monkeypatch.setattr(util, "atomic_write", crash)
     with pytest.raises(util.YggError):
@@ -522,10 +522,10 @@ def test_an_adopted_version_is_recorded_only_after_its_content_is_cached(world, 
     _scripted_issue(adapter, monkeypatch, {"updatedAt": "t2", "description": adapter.encode(newer)})
     real = util.atomic_write
 
-    def crash(path, text, mode=None):
+    def crash(path, text, mode=None, **kwargs):
         if str(path).endswith("WP-1.md"):
             raise OSError("disk gone")
-        return real(path, text, mode)
+        return real(path, text, mode, **kwargs)
     monkeypatch.setattr(adapter.util, "atomic_write", crash)
     with pytest.raises(OSError):
         adapter._resolve_issue("p1", "WP-1", "iss-1", "p1/WP-1")
@@ -823,10 +823,10 @@ def test_a_crash_in_resolve_after_the_confirmation_before_the_cache_write_is_rec
     _issue_world(adapter, monkeypatch, {"updatedAt": "t2", "description": adapter.encode(newer)}, pending=newer)
     real = util.atomic_write
 
-    def crash(path, text):
+    def crash(path, text, *args, **kwargs):
         if str(path).endswith("issues/WP-1.md"):
             raise KeyboardInterrupt("the process dies before the cache write")
-        real(path, text)
+        real(path, text, *args, **kwargs)
     monkeypatch.setattr(util, "atomic_write", crash)
     with pytest.raises(KeyboardInterrupt):
         adapter._resolve_issue("p1", "WP-1", "iss-1", "p1/WP-1")

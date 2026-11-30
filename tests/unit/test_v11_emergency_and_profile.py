@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from yggdrasil import util
-from test_round2 import clear_caches, world  # noqa: F401  (fixture and helper)
+from test_fixes_02 import clear_caches, world  # noqa: F401  (fixture and helper)
 
 SENTINEL = "sentinel-value-9f3a1c"
 BROKEN = [(b"models: [\n", "not valid YAML at line"), (b"- a\n", "not a mapping"), (b"a: 1\n\xff\xfe", "not valid YAML")]

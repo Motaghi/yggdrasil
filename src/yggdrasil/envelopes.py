@@ -53,7 +53,7 @@ def commit_ranges(project: dict, envelope: dict | None = None) -> tuple[list[dic
             branch, sha = line.split()
             if (repo, branch) not in seen:
                 flags.append("created-since-snapshot: " + branch + " in " + repo)
-                ranges.append({"repo": repo, "branch": branch, "range": "0" * 40 + ".." + sha})
+                ranges.append({"repo": repo, "branch": branch, "range": util.zero_id(repo) + ".." + sha})
     if not ranges and integration and not flags:
         ranges.append({"repo": integration["repo"], "branch": integration["branch"],
                        "range": integration["sha"] + ".." + integration["sha"]})
@@ -81,7 +81,7 @@ def morning_go_item(project: dict, kind: str, ref: str, *, ranges: bool = True, 
 
 
 def _envelopes(base) -> list[dict]:
-    """Envelope records that count: written by an authority actor (A1.4, ruling 49)."""
+    """Envelope records that count: written by an authority actor (A1.4)."""
     from .commands import authority_actors
     allowed = authority_actors()
     found = []

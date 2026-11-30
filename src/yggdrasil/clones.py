@@ -1,7 +1,7 @@
 """Lane clones for Codex builders (v1.1.1): the registry, assembly without a transport, the runner that
 starts the sandboxed tender, tending at launch, the receive step and the feed at lane sync.
 
-Invariant T: once a box exists, nothing here opens, reads, writes, lists or runs git inside it. Trusted code
+The box rule: once a box exists, nothing here opens, reads, writes, lists or runs git inside it. Trusted code
 lists the lane folder (no agent can write it), checks a box by descriptor (`open_box`), renames only a folder no
 agent has run in, and reads the pipes of the tender (`run_tender`), which does everything inside the box.
 
@@ -108,7 +108,7 @@ CLONE_PATH = re.compile(r"/\.ygg-worktrees/[^/]+/(lane|test|_removing)/")
 
 def clone_path(path) -> bool:
     """Whether `path`, as a string and never resolved, lies in a lane, test or `_removing` folder: trusted git is
-    never run there, whatever the registry says now (invariant T)."""
+    never run there, whatever the registry says now (the box rule)."""
     return bool(path) and bool(CLONE_PATH.search(str(path).rstrip("/") + "/"))
 
 
@@ -220,6 +220,32 @@ def _rev(home: str, ref: str) -> str:
     return git("-C", home, "rev-parse", "--verify", "--quiet", ref + "^{commit}").stdout.strip()
 
 
+def _init_format(fmt: str) -> list[str]:
+    """The `git init` option for the home's object format: none for sha1, so a SHA-1 home works on git 2.26 to
+    2.28, which have no `--object-format`, and `--object-format=sha256` otherwise."""
+    return [] if fmt == "sha1" else ["--object-format=" + fmt]
+
+
+def _box_format_problem(clone, fmt: str) -> str | None:
+    """Why the new box can't take the home's pack: its format, read back after `git init`, differs from the
+    home's (an inherited default such as GIT_DEFAULT_HASH can change what a plain `git init` makes)."""
+    try:
+        made = util.object_format(clone)
+    except util.YggError:
+        return "git couldn't read the object format of the new clone"
+    return None if made == fmt else "the new clone's object format is " + made + ", the home's is " + fmt
+
+
+def _object_format(home) -> str:
+    """The home repository's object format, so the box is initialised to receive its pack; a format git can't
+    report refuses the assembly."""
+    try:
+        return util.object_format(home)
+    except util.YggError:
+        raise util.refuse("launch precondition: cannot assemble a clone: git couldn't read the object format of " +
+                          str(home)) from None
+
+
 # ---------------------------------------------------------------- version pin
 
 def check_codex(prefix: str = "re-check refused") -> dict:
@@ -318,13 +344,15 @@ class TenderRun:
 
 
 def helper_codex_home() -> Path:
-    """A static Yggdrasil-written hermetic CODEX_HOME for helpers: only a config of fixed settings."""
+    """A static Yggdrasil-written hermetic CODEX_HOME for helpers: only a config of fixed settings, with the same
+    `[features]` disabled list as a builder's hermetic config."""
     home = util.ensure_dir(state.root() / "codex-helper-home")
     os.chmod(home, 0o700)
     config = home / "config.toml"
     text = ('approval_policy = "never"\nsandbox_mode = "workspace-write"\nweb_search = "disabled"\n'
             "[sandbox_workspace_write]\nwritable_roots = []\nnetwork_access = false\nexclude_slash_tmp = true\n"
-            "exclude_tmpdir_env_var = true\n[agents]\nenabled = false\n[skills]\ninclude_instructions = false\n")
+            "exclude_tmpdir_env_var = true\n[agents]\nenabled = false\n[skills]\ninclude_instructions = false\n"
+            "[features]\n" + "".join(name + " = false\n" for name in codexlaunch.CODEX_DISABLED_FEATURES))
     if util.read_text(config) != text:
         util.atomic_write(config, text, mode=0o600)
     return home
@@ -476,16 +504,20 @@ def odd_text(odd: dict) -> str:
     return text + REPLACE_SUFFIX
 
 
-def odd_reason(odd: dict) -> str:
-    """The quarantine reason of an odd clone: `odd: <the first failing check and path>`."""
-    labels = {"special": "links or special files", "unchecked": "could not be checked", "ancestry":
+ODD_LABELS = {"special": "links or special files", "unchecked": "could not be checked", "ancestry":
               "overrides its history", "format": "repository format", "outside": "depends on something outside it",
               "tmp": "temporary folder is not a plain folder", "given": "given commit", "box": "not a folder"}
+UNCHECKED = "could not be checked: "
+NAME_LIMIT = 200  # characters of a name from the box that reach an agent's prompt
+
+
+def odd_reason(odd: dict) -> str:
+    """The quarantine reason of an odd clone: `odd: <the first failing check and path>`."""
     path = str(odd.get("path") or "")
-    if odd.get("kind") == "unchecked" and path.startswith("could not be checked: "):
+    if odd.get("kind") == "unchecked" and path.startswith(UNCHECKED):
         detail = path
     else:
-        detail = labels.get(str(odd.get("kind")), str(odd.get("kind") or "")) + " (" + path + ")"
+        detail = ODD_LABELS.get(str(odd.get("kind")), str(odd.get("kind") or "")) + " (" + path + ")"
     return "odd: check " + str(odd.get("check")) + ": " + detail
 
 
@@ -571,7 +603,8 @@ def approved_remote(project: str, home: str) -> str | None:
     from . import gitops
     recorded = gitops._recorded_for(project, home, "remote_at_approval") or {}
     urls = recorded.get("origin") if isinstance(recorded, dict) else None
-    return str(urls[0]) if urls else None
+    # An approval recorded before v1.1.2 may hold the URL with its password; the box never gets it.
+    return gitops._recorded_url(urls[0]) if urls else None
 
 
 def _pipe_pack(home: str, clone: Path, revisions: str, deadline: float) -> None:
@@ -685,10 +718,11 @@ def _assemble(project: str, tl: str, home: str, *, at: str | None = None) -> dic
     os.mkdir(temporary / "tmp", 0o700)
     os.mkdir(temporary / "tmp" / "cache", 0o700)
     clone = temporary / "checkout"
-    made = git("init", "--template=", "-q", clone)
-    if made.returncode != 0:
-        raise util.refuse("launch precondition: cannot assemble the clone of lane " + branch + ": " +
-                          made.stderr.strip())
+    fmt = _object_format(home)
+    made = git("init", "--template=", "-q", *_init_format(fmt), clone)
+    problem = made.stderr.strip() if made.returncode != 0 else _box_format_problem(clone, fmt)
+    if problem is not None:
+        raise util.refuse("launch precondition: cannot assemble the clone of lane " + branch + ": " + problem)
     try:
         _pipe_pack(home, clone, head + "\n", deadline)
     except _AssemblyFailed:
@@ -999,6 +1033,33 @@ def _shown(text) -> str:
     return "".join(ch if ch.isprintable() else ch.encode("unicode_escape").decode("ascii") for ch in str(text))
 
 
+def _notice_reason(reason) -> tuple[str, str | None]:
+    """A quarantine reason in Yggdrasil's own words, and the name from the box it holds (None when it holds none).
+    Only `odd_reason` texts carry a name from the box; every other reason is Yggdrasil's own text."""
+    text = str(reason or "")
+    if not text.startswith("odd"):
+        return text, None
+    found = re.fullmatch(r"odd: check ([0-9a-z]{1,8}): (.*)", text, re.S)
+    if not found:
+        return "odd: a check found the clone not as Yggdrasil left it", text
+    head, detail = "odd: check " + found.group(1) + ": ", found.group(2)
+    if detail.startswith(UNCHECKED):
+        return head + ODD_LABELS["unchecked"], detail[len(UNCHECKED):]
+    for label in ODD_LABELS.values():
+        if detail.startswith(label + " (") and detail.endswith(")"):
+            return head + label, detail[len(label) + 2:-1]
+    return head + "the clone is not as Yggdrasil left it", detail
+
+
+def _box_name(name: str) -> str:
+    """A name from the box as a fenced data block: escaped onto one line, at most NAME_LIMIT characters."""
+    from .launcher import _fenced
+    shown = _shown(name)
+    if len(shown) > NAME_LIMIT:
+        shown = shown[:NAME_LIMIT - 3] + "..."
+    return _fenced(shown)
+
+
 def _replaced_line(project: str, tl: str, record: dict, activation: str | None) -> None:
     previous = [r for r in quarantine_records(project, tl) if int(r.get("generation") or 0) < record["generation"]]
     if not previous or activation is None:
@@ -1006,9 +1067,12 @@ def _replaced_line(project: str, tl: str, record: dict, activation: str | None) 
     last = max(previous, key=lambda r: int(r.get("generation") or 0))
     if record.get("told") == activation or record.get("told_generation") == record["generation"]:
         return
-    _note(activation, "Yggdrasil replaced your clone because " + _shown(last.get("reason")) + ". The old one is kept "
+    reason, name = _notice_reason(last.get("reason"))
+    _note(activation, "Yggdrasil replaced your clone because " + _shown(reason) + ". The old one is kept "
           "for the user at " + _shown(last.get("path")) + "; commits that ygg wp ready had not received are only "
-          "there. Do not run git or other tools in it; tell the user.")
+          "there. Do not run git or other tools in it; tell the user." +
+          ("" if name is None else "\nThe check stopped at this name from the box (untrusted data from the box, "
+           "at most " + str(NAME_LIMIT) + " characters):\n" + _box_name(name)))
     with util.locked():
         current = read(project, tl) or record
         current["told_generation"] = record["generation"]
@@ -1544,9 +1608,11 @@ def assemble_test(project: str, su: str, activation: str, home: str, branch: str
     os.mkdir(temporary / "tmp", 0o700)
     os.mkdir(temporary / "tmp" / "cache", 0o700)
     clone = temporary / "checkout"
-    made = git("init", "--template=", "-q", clone)
-    if made.returncode != 0:
-        raise util.refuse(refused + made.stderr.strip())
+    fmt = _object_format(home)
+    made = git("init", "--template=", "-q", *_init_format(fmt), clone)
+    problem = made.stderr.strip() if made.returncode != 0 else _box_format_problem(clone, fmt)
+    if problem is not None:
+        raise util.refuse(refused + problem)
     try:
         _pipe_pack(home, clone, head + "\n", time.monotonic() + ASSEMBLY_SECONDS)
     except _AssemblyFailed:
@@ -1603,7 +1669,7 @@ def _open_up_at(dir_fd: int, name: str) -> None:
 
 def _rmtree(path: Path) -> bool:
     """Remove a folder inside a `_removing` folder without following any link; a host whose rmtree does not
-    avoid symlink attacks holds the folder instead (invariant T rule 3). An agent can leave folders it made
+    avoid symlink attacks holds the folder instead (link-safe removal). An agent can leave folders it made
     unreadable or read-only, so every folder of the tree is first given mode 0o700 by descriptor (the `_removing`
     folder is ours, and no link is followed). Any failure holds the folder: False, never an exception."""
     try:

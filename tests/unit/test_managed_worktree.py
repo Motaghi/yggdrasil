@@ -5,7 +5,7 @@ import os
 import pytest
 
 from yggdrasil import util
-from test_round2 import clear_caches, world  # noqa: F401  (shared fixture)
+from test_fixes_02 import clear_caches, world  # noqa: F401  (shared fixture)
 
 
 def test_inside_a_managed_worktree_a_session_without_markers_is_managed(world, monkeypatch, tmp_path):

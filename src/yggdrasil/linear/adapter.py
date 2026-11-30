@@ -2,13 +2,13 @@
 
 Every tracker write goes to Linear first and to the local cache (`$YGG_STATE_ROOT/linear-cache`) second, so
 a failed Linear call leaves nothing written locally and the command can be run again. Every tracker read is
-served by the cache. The cache is valid until the tracker revision changes (ruling 109): the revision is the
+served by the cache. The cache is valid until the tracker revision changes: the revision is the
 `updatedAt` of the documents whose concurrent change would lose data, the programme journals and the id
 counters. `refresh()` checks it with one request and re-reads only what changed; a write to one of those
 documents first checks that Linear still holds the version the cache holds, so a write can never replace a
 change it has not seen.
 
-The Linear journal is the authority (ruling 86), but a changed guarded document is adopted only when it
+The Linear journal is the authority, but a changed guarded document is adopted only when it
 extends what the cache holds: journal entries may be appended or marked cleared, never altered or removed,
 and counters may only rise. Anything else is not adopted, the cache stays as it is, one
 `ygg-tracker-rewrite` alert is raised, and writes to that document are refused until it is resolved.
@@ -30,7 +30,7 @@ Mapping (tracker standard v1, "PRINCE2 to tracker mapping"):
 | `_ygg/<file>` | document on the team-private control project `_ygg-control` (counters, the root journal) |
 
 `pull()` rebuilds the cache from Linear alone (`ygg rehydrate`): the control project's documents, then every
-initiative and project the app created, with their documents and issues (ruling 49). A document is adopted
+initiative and project the app created, with their documents and issues. A document is adopted
 when the app actor (or a configured `linear_authority_actor_ids` user) created it and updated it last.
 Linear's Issue, Initiative and Project types name no last updater, so those are adopted only as the app
 recorded them in its registry document (`_ygg/linear-registry.json`, a document on the control project):
@@ -41,7 +41,7 @@ Design point, not built: edits made in Linear's own interface. The tick only che
 an issue or document changed in Linear by a person is not seen until a rehydrate, where it is refused unless
 an authority actor made it. Seeing such edits on every tick, for example authority comments that should wake
 a PM, needs a cheap changed-since query; the published API filters by `updatedAt`, so it costs one more
-request per tick. Webhooks are planned for a later release (ruling 109).
+request per tick. Webhooks are planned for a later release.
 """
 
 from __future__ import annotations
@@ -403,9 +403,152 @@ def _adopt(identifier: str, relative: str, remote: dict) -> bool:
                         problem + "; writes to it are held until it is resolved", path=relative)
             _remember(**{"rejected:" + identifier: remote.get("updatedAt")})
         return False
-    util.atomic_write(cache_root() / relative, text)
+    util.atomic_write(cache_root() / relative, cache_text(relative, text), verbatim=True)
     _remember(**{"updated:" + identifier: remote.get("updatedAt"), "path:" + identifier: relative})
     return True
+
+
+def cache_text(relative: str, text: str) -> str:
+    """The cache's copy of a document adopted from Linear, redacted the way its writer redacts: a JSON document
+    one string value at a time (each line of a `.jsonl` file on its own), other text as text. Both readings are
+    idempotent, so text Yggdrasil wrote comes back byte for byte, and a JSON document whose values need nothing
+    is kept as it is; only one that holds a secret-shaped value it did not get from Yggdrasil is serialized
+    again, from its redacted values, so no JSON escape is ever cut."""
+    if relative.endswith(".json"):
+        return _json_cache_text(text, indent=2)
+    if relative.endswith(".jsonl"):
+        return _jsonl_cache_text(text)
+    return util.redact(text)
+
+
+# The most passes `_jsonl_cache_text` makes before it fails closed; a real document settles in one or two.
+JSONL_PASSES = 4
+# What a line that does not settle becomes: a fixed record that holds nothing and that every pass keeps as it is.
+SETTLED_MARKER = '{"ygg_redacted": "[REDACTED]"}'
+
+
+def _jsonl_cache_text(text: str) -> str:
+    """`_jsonl_once` repeated until its output stops changing, so `cache_text` of its own result changes nothing.
+    One pass can feed the next: re-serializing a record escapes its non-ASCII characters, which the text pass may
+    then read as a longer value and redact, and that can make two keys equal, which the next structured pass
+    collapses. After `JSONL_PASSES` passes without a fixed point it fails closed: each line still changing
+    becomes `SETTLED_MARKER`, and if that is not stable either (the passes can join lines), every line does."""
+    current = text
+    for _ in range(JSONL_PASSES):
+        following = _jsonl_once(current)
+        if following == current:
+            return current
+        current = following
+    following = _jsonl_once(current)
+    if following == current:
+        return current
+    lines, after = current.split("\n"), following.split("\n")
+    if len(lines) == len(after):
+        settled = "\n".join(line if line == later else SETTLED_MARKER for line, later in zip(lines, after))
+        if _jsonl_once(settled) == settled:
+            return settled
+    return "\n".join(SETTLED_MARKER if line.strip() else line for line in lines)
+
+
+def _jsonl_once(text: str) -> str:
+    """One pass over a `.jsonl` document."""
+    # Two readers read a cached `.jsonl` file: `util.read_lines` ends a line at `\n` only, the journal reader
+    # (through `util.normalise_newlines`) also at `\r\n` and a lone `\r`. So each `\n` line is read the way
+    # either reader could: as one JSON record (one trailing `\r` aside), else piece by piece at each `\r`,
+    # else (no `\r` at all) as text no reader can parse. Never at U+2028 or the other `splitlines` breaks,
+    # which JSON allows inside a string. Every ending is kept byte for byte. When any line is not one JSON
+    # record, the file is no longer what Yggdrasil wrote: it is first read as text, with and without its CRs
+    # (`_strict`), so a name, key or value that spans a CR or a line is hidden before any piece is redacted
+    # on its own (which could cut it), then line by line as above, then as text again. This may break a JSON
+    # piece, which then fails closed for every reader.
+    lines = text.split("\n")
+    if all(_record(line) for line in lines if line.strip(" \t\r")):
+        return "\n".join(_jsonl_line(line) for line in lines)
+    return _strict("\n".join(_jsonl_line(line) for line in _strict(text).split("\n")))
+
+
+def _record(line: str) -> bool:
+    """Whether a `\n` line is one JSON record, one trailing `\r` aside (what `util.read_lines` reads)."""
+    return _parses(line[:-1] if line.endswith("\r") else line)
+
+
+def _strict(text: str) -> str:
+    """`text` redacted as text, and again with its CRs left out of the reading (a display or a reader that drops
+    them would join what they cut), until nothing changes. Each replacement removes characters that are not
+    part of a marker, or shortens the text, so it ends."""
+    while True:
+        once = util.redact(_without_cr(text))  # the CR-free reading first: a CR-cut pass could split a value
+        if once == text:
+            return text
+        text = once
+
+
+def _without_cr(text: str) -> str:
+    """The secret-shaped values of `text` read with every `\r` left out, replaced in `text` itself (a value's CRs
+    go with it)."""
+    if "\r" not in text:
+        return text
+    kept = [index for index, char in enumerate(text) if char != "\r"]
+    flat = "".join(text[index] for index in kept)
+    parts, last = [], 0
+    for _start, value, end in util.secret_spans(flat, wide=True):
+        if end <= value:
+            continue
+        begin, stop = kept[value], kept[end - 1] + 1
+        parts += [text[last:begin], "[REDACTED]"]
+        last = stop
+    return "".join(parts) + text[last:]
+
+
+def _jsonl_line(line: str) -> str:
+    body, cr = (line[:-1], "\r") if line.endswith("\r") else (line, "")
+    if not body.strip(" \t"):
+        return line
+    if _parses(body):
+        return _json_cache_text(body, indent=None) + cr
+    if "\r" not in line:
+        return util.redact(line)  # no reader can parse it: read as text, as in v1.1.1
+    # The journal reader cuts the line at each CR and may read the pieces that parse on their own, so each piece
+    # is redacted on its own: one that parses as JSON one value at a time, any other as text, a blank one kept.
+    # The CR bytes between them are kept.
+    return "\r".join(_cr_piece(piece) for piece in line.split("\r"))
+
+
+def _cr_piece(piece: str) -> str:
+    if not piece.strip(" \t"):
+        return piece
+    return _json_cache_text(piece, indent=None) if _parses(piece) else util.redact(piece)
+
+
+def _parses(text: str) -> bool:
+    try:
+        json.loads(text)
+    except ValueError:
+        return False
+    return True
+
+
+def _json_cache_text(text: str, indent) -> str:
+    """The raw text is kept only when the parsed reading holds everything the text holds and needs no redaction.
+    A key repeated in any object breaks that (the parser keeps only its last value, so an earlier one is never
+    read), so such a document is always serialized again from its redacted values; Yggdrasil never writes a
+    repeated key. Nothing else the parser accepts is dropped from the reading: escapes decode into the strings
+    that are redacted, numbers, `NaN` and the infinities are not strings, and text after the value is refused."""
+    repeated = []
+
+    def pairs(items):
+        keys = [key for key, _ in items]
+        if len(set(keys)) != len(keys):
+            repeated.append(True)
+        return dict(items)
+    try:
+        data = json.loads(text, object_pairs_hook=pairs)
+    except ValueError:
+        return util.redact(text)  # not JSON at all: read as text, as any other document
+    cleaned = util.redact_data(data)
+    if cleaned == data and not repeated:
+        return text
+    return json.dumps(cleaned, indent=indent) + ("\n" if indent is not None else "")
 
 
 class Changed(YggError):
@@ -436,7 +579,7 @@ def _put_document(container: str, container_id: str, relative: str, title: str, 
                 _sha(held) == _sha(util.read_text(cache_root() / relative)):
             # Linear holds exactly the content this write was computed from, under a version this process never
             # recorded: Linear moves a document's updatedAt after the update that set the content has returned
-            # (pilot 2, 20 Nov). No change goes unseen, so the version is recorded and the write goes on.
+            # (found in a trial run, 20 Nov 2026). No change goes unseen, so the version is recorded and the write goes on.
             _remember(**{"updated:" + identifier: remote["updatedAt"]})
         elif moved:
             if _adopt(identifier, relative, remote):
@@ -581,8 +724,9 @@ def _resolve_issue(project: str, identifier: str, linear_id: str, registry_key: 
     path = cache_root() / "projects" / project / "issues" / (identifier + ".md")
     if _sha(util.read_text(path)) != digest:
         # The app's own newer version, which the cache never received: adopted durably first, its version
-        # recorded only after, and the command (computed from the stale cache) refused for a re-run.
-        util.atomic_write(path, text)
+        # recorded only after, and the command (computed from the stale cache) refused for a re-run. Its hash
+        # matched what the app wrote, so it is cached as it is: another redaction pass could change it.
+        util.atomic_write(path, text, verbatim=True)
         _remember(**{"issue-updated:" + linear_id: remote.get("updatedAt"), UNSYNCED + registry_key: None})
         raise _Settled(util.EXIT_TRACKER, "linear: issue " + identifier + " changed in Linear since it was read; "
                        "run the command again")
@@ -665,7 +809,10 @@ def _put_issue(project: str, identifier: str, text: str, previous: str):
     else:
         title = identifier + " " + str(header.get("title") or header.get("question") or header.get("reason")
                                        or kind)
-    labels = [str(label) for label in (header.get("labels") or [])]
+    # Every field decoded from the record's YAML is redacted before it reaches a mutation: a YAML-quoted value
+    # (a doubled `'`, an escape) can hide a secret from the plain-text redaction of the serialized record.
+    title = util.redact(title)
+    labels = [util.redact(str(label)) for label in (header.get("labels") or [])]
     labels.append("std:v" + str(int(header.get("standard_version") or 1)))
     if kind in KIND_LABELS and kind not in labels:
         labels.append(kind)
@@ -740,7 +887,9 @@ def _put_issue(project: str, identifier: str, text: str, previous: str):
             ref = project + "/" + identifier + "#" + position
             if ref in posted:
                 continue
-            body = "kind: " + str(entry.get("kind")) + "\n\n" + str(entry.get("body") or util.dump_yaml(entry))
+            # The decoded body redacted as text, or the whole entry redacted value by value before it is dumped.
+            body = ("kind: " + util.redact(str(entry.get("kind"))) + "\n\n" +
+                    (util.redact(str(entry["body"])) if entry.get("body") else util.dump_yaml(util.redact_data(entry))))
             _succeeded(gql("YggComment", "mutation YggComment($input: CommentCreateInput!) { commentCreate("
                            "input: $input) { success } }",
                            {"input": {"issueId": linear_id, "body": body + "\n\n" + REF + ref}}), "commentCreate")
@@ -870,8 +1019,20 @@ def _foreign(what: str, name: str, skipped: list) -> None:
     skipped.append(what + " " + name)
 
 
-def _write_cache(relative: str, text: str) -> None:
-    util.atomic_write(cache_root() / relative, text)
+APPROVAL = re.compile(r"^projects/[^/]+/pid-approved\.json$")
+
+
+def _write_cache(relative: str, text: str, node: dict | None = None) -> None:
+    if relative == REGISTRY:
+        util.atomic_write(cache_root() / relative, text)  # the registry keeps its own handling
+        return
+    if APPROVAL.match(relative) and ((node or {}).get("updatedBy") or {}).get("id") == _viewer():
+        # An approval the app itself wrote last is cached byte for byte, as it was written: the approval
+        # migration writes it verbatim and keeps every field but the stripped remote exactly as it was, which a
+        # redaction pass here could change. An approval last changed by an authority actor is redacted as usual.
+        util.atomic_write(cache_root() / relative, text, verbatim=True)
+        return
+    util.atomic_write(cache_root() / relative, cache_text(relative, text), verbatim=True)
 
 
 def _pull_documents(container: str, container_id: str, base: str, actors: set, skipped: list) -> int:
@@ -893,7 +1054,7 @@ def _pull_documents(container: str, container_id: str, base: str, actors: set, s
             values.update({"guarded:" + node["id"]: relative, "path:" + node["id"]: relative,
                            "updated:" + node["id"]: node.get("updatedAt")})
         else:
-            _write_cache(relative, text)
+            _write_cache(relative, text, node)
         _remember(**values)
         count += 1
     return count
@@ -959,7 +1120,10 @@ def pull() -> dict:
                         entry.get("linear") != issue.get("id") or (_sha(text) != entry.get("sha256") and not landed):
                     _foreign("issue", name + "/" + (identifier or str(issue.get("id"))), skipped)
                     continue
-                _write_cache("projects/" + name + "/issues/" + identifier + ".md", text)
+                # Exactly the text the app wrote (its hash matched): already redacted value by value when it was
+                # rendered, so it is cached as it is.
+                util.atomic_write(cache_root() / "projects" / name / "issues" / (identifier + ".md"), text,
+                                  verbatim=True)
                 _remember(**{"issue:" + name + ":" + identifier: issue["id"],
                              "issue-updated:" + issue["id"]: issue.get("updatedAt")})
                 counts["issues"] += 1

@@ -24,11 +24,11 @@ ROOT = Path(__file__).resolve().parents[2]
 
 def test_version_sources_agree(capsys):
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["version"]
-    assert pyproject == yggdrasil.__version__ == importlib.metadata.version("yggdrasil") == "1.1.1"
+    assert pyproject == yggdrasil.__version__ == importlib.metadata.version("yggdrasil") == "1.1.2"
     with pytest.raises(SystemExit) as stopped:
         cli.main(["--version"])
     assert stopped.value.code == 0
-    assert capsys.readouterr().out == "ygg 1.1.1\n"
+    assert capsys.readouterr().out == "ygg 1.1.2\n"
 
 
 def test_demo_driver_imports_no_config_state_or_tracker():

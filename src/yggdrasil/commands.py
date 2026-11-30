@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+import sys
 from pathlib import Path
 from urllib.parse import quote
 
@@ -439,7 +440,7 @@ def managed_input(file) -> Path:
 
 def _relayed_upload_check(path) -> None:
     """A relayed call (YGG_VIA_RELAY) names only its own request's uploads; anything else is refused on the text
-    of the path, before any file system access (v1.1.1, invariant T)."""
+    of the path, before any file system access (v1.1.1, the box rule)."""
     from . import relay
     refusal = relay.relayed_file_refusal(path)
     if refusal:
@@ -934,11 +935,81 @@ def _guarded(header: dict) -> dict:
 
 
 def approved_pid(project_name: str) -> dict | None:
-    """The guarded PID fields as the user approved them, or None before approval."""
+    """The guarded PID fields as the user approved them, or None before approval. An approval recorded before
+    v1.1.2 may hold a remote URL with credentials: what this returns holds the stripped form, in memory only."""
     data = util.read_json(tracker.project_dir(project_name) / "pid-approved.json")
     if not isinstance(data, dict) or data.get("actor") not in authority_actors():
         return None
+    if _credentialed(data):
+        data = dict(data, remote_at_approval=_stripped_remotes(data.get("remote_at_approval")))
     return data
+
+
+def _stripped_remotes(remotes):
+    """`remote_at_approval` ({repo path: {remote name: [url, ...]}}) with every URL's credentials stripped."""
+    from .gitops import strip_userinfo
+    if not isinstance(remotes, dict):
+        return remotes
+    stripped = {}
+    for path, names in remotes.items():
+        if isinstance(names, dict):
+            names = {name: [strip_userinfo(url) if isinstance(url, str) else url for url in urls]
+                     if isinstance(urls, list) else urls for name, urls in names.items()}
+        stripped[path] = names
+    return stripped
+
+
+def _credentialed(data) -> bool:
+    return isinstance(data, dict) and "remote_at_approval" in data and \
+        _stripped_remotes(data["remote_at_approval"]) != data["remote_at_approval"]
+
+
+# Commands that run inside an agent's sandbox (the lane hooks, the push guard, the agent hooks): they only strip
+# approved URLs in memory, write nothing and take no lock.
+SANDBOX_READERS = {"lane-check", "push-guard", "hook", "_tend", "demo", "init"}
+# The safety commands act on local evidence first and never wait on the journal lock for this.
+NO_MIGRATION = SANDBOX_READERS | {"stop", "pause", "resume"}
+
+
+def migrate_approved_remotes(command: str | None) -> list[str]:
+    """Rewrite each older `pid-approved.json` whose `remote_at_approval` holds credentials, replacing only that
+    field with the stripped form of the same destinations: atomically, under the journal lock, through the
+    selected tracker (Linear included). Runs only for a trusted, writable command: the user's or the
+    conductor's, never a managed session's (`state.managed_session`: YGG_NODE, YGG_ACTIVATION or a managed
+    worktree), a relayed call or a sandbox reader, so a command later refused as managed has migrated nothing.
+    A failure leaves the record for the next such command, with one stderr line naming the project; every
+    reader strips in memory meanwhile. Returns the projects rewritten."""
+    if command is None or command in NO_MIGRATION or util.env("YGG_VIA_RELAY") or state.managed_session():
+        return []
+    try:
+        base = tracker.root() / "projects"
+        candidates = sorted(base.glob("*/pid-approved.json")) if base.is_dir() else []
+    except (YggError, OSError, ValueError):
+        return []
+    done = []
+    for path in candidates:
+        try:
+            if _credentialed(util.read_json(path)) and _rewrite_approved_remote(path):
+                done.append(path.parent.name)
+        except (YggError, OSError, ValueError, RuntimeError):
+            print("ygg: the approval record of project " + path.parent.name + " was not rewritten; it is "
+                  "retried on the next command", file=sys.stderr)
+    return done
+
+
+def _rewrite_approved_remote(path) -> bool:
+    with util.locked():
+        tracker.ensure_writable()
+        data = util.read_json(path)
+        if not _credentialed(data):
+            return False
+        remotes = _stripped_remotes(data["remote_at_approval"])
+        if util.redact_data(remotes) != remotes:
+            raise ValueError("stripped remotes still hold a credential")
+        # Only `remote_at_approval` changes, and it was just checked; every other field is written back as
+        # stored, so the wider v1.1.2 redactor does not rewrite values an older version kept.
+        tracker.write_json(path, dict(data, remote_at_approval=remotes), verbatim=True)
+        return True
 
 
 def _render_doc(issue) -> str:

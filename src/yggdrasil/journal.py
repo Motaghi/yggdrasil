@@ -215,7 +215,7 @@ FORMATS = {
     "wake": {"wake_id": re.compile(r"^w-[0-9a-f]{12}$"), "reason": re.compile(r"^[A-Za-z0-9%._~:@-]{1,2400}$")},
     "timebox-signal": {"key": re.compile(r"^[a-z0-9][a-z0-9-]{0,62}:[0-9]{1,4}:[0-9]{1,6}$")},
     "relay-grant": {}, "morning-go-open": {}, "counter": {},
-    # Reasons are percent-encoded since round 13; the legacy plain form (criteria:WP-1, message:m-0001,
+    # Newer reasons are percent-encoded; the legacy plain form (criteria:WP-1, message:m-0001,
     # boat:job17:done) is still trusted. Decoding is the same for both: unquote leaves a legacy reason as is.
     "event": {"event_id": re.compile(r"^e-[0-9a-f]{12}$"), "reason": re.compile(r"^[A-Za-z0-9%._~:@-]{1,2400}$")},
     "envelope-ended": {"key": re.compile(r"^EN-[0-9]{4,9}$")},

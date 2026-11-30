@@ -1,4 +1,4 @@
-"""Yggdrasil's lane check (ruling 130; A11 AC-15, AC-16, AC-31, AC-64, AC-66 to AC-70, AC-93; lane 1).
+"""Yggdrasil's lane check (A11 AC-15, AC-16, AC-31, AC-64, AC-66 to AC-70, AC-93; lane 1).
 
 `ygg lane-check <hook> [args]` is what every file in Yggdrasil's lane hooks folder runs, from the installed
 package. The home's own hooks never run on a lane commit: its own checks run before the merge into main.
@@ -20,6 +20,7 @@ the same rules with Yggdrasil's own git over a package's commits, at `ygg wp rea
 
 from __future__ import annotations
 
+import contextlib
 import os
 import stat
 import re
@@ -100,7 +101,6 @@ class CheckError(Exception):
     pass
 
 
-ZERO = "0" * 40
 LANE_BRANCH = re.compile(r"^(?:refs/heads/)?ygg/([A-Za-z0-9_.-]+)/lane/([A-Za-z0-9_.-]+)$")
 HOOK_PREFIXES = (".husky/", ".githooks/")
 HOOK_FILES = (".pre-commit-config.yaml",)
@@ -208,7 +208,7 @@ def _same_folder(path: str, identity: tuple) -> bool:
 
 def _spellings(path: str) -> set:
     """A registry checkout path `<box>/checkout` as text, and with only the folders above the box resolved (Yggdrasil's
-    own layout, as git spells its top level); the box and its checkout are never resolved (v1.1.1, invariant T)."""
+    own layout, as git spells its top level); the box and its checkout are never resolved (v1.1.1, the box rule)."""
     text = os.path.normpath(path)
     box, checkout = os.path.split(text)
     parent, name = os.path.split(box)
@@ -247,15 +247,18 @@ def _target(args) -> str | None:
     return None
 
 
-def _git(*args, binary: bool = False, check: bool = True, objects: bool = False):
+def _git(*args, binary: bool = False, check: bool = True, objects: bool = False, stdin=None, store=None):
     # Yggdrasil's own git safety, keeping GIT_INDEX_FILE: a commit hook scans the index git hands it.
     # `objects`: a call that may name a commit the home holds; in a registered clone it reads the home's objects
-    # for this one git process (v1.1.1). Everywhere else it changes nothing.
+    # for this one git process (v1.1.1). Everywhere else it changes nothing. `store`: the object variables of a
+    # private object folder (`_private_objects`), set last.
     environment = util.git_env(home_objects=_objects(_target(args)) if objects else None)
+    if store:
+        environment.update(store)
     if os.environ.get("GIT_INDEX_FILE"):
         environment["GIT_INDEX_FILE"] = os.path.abspath(os.environ["GIT_INDEX_FILE"])
     result = subprocess.run(["git", *util.GIT_SAFETY, *map(str, args)], capture_output=True, text=not binary,
-                            env=environment)
+                            env=environment, input=stdin)
     if check and result.returncode != 0:
         detail = result.stderr if not binary else result.stderr.decode("utf-8", "replace")
         raise CheckError("git " + " ".join(map(str, args[:2])) + " failed: " + detail.strip())
@@ -290,7 +293,7 @@ def _terms_in(text: str, terms: list[str]) -> list[str]:
 
 
 def _secret(text: str) -> bool:
-    return bool(SECRET.search(text) or util.has_secret(text))
+    return bool(SECRET.search(text) or util.has_secret(text, wide=False))
 
 
 def _key_secret(text: str) -> bool:
@@ -310,8 +313,14 @@ def added_token_line(data: str, present) -> int | None:
     value) in `data` that is not pre-existing, or None. `present(text, field)` tells whether the tree of a parent
     of the commit holds that text (for a `refresh_token`, `field` is true and the text is the value alone, so
     spacing around the field name does not count); it is called only when there is a match, so ordinary commits
-    pay nothing."""
-    for start, value, end in util.secret_spans(data, keys=False):
+    pay nothing. A `present` with a `prime` attribute is handed every match of `data` first, in one call."""
+    spans = list(util.secret_spans(data, keys=False, wide=False))
+    if not spans:
+        return None
+    prime = getattr(present, "prime", None)
+    if prime is not None:
+        prime([(data[value:end], value != start) for start, value, end in spans])
+    for start, value, end in spans:
         if not present(data[value:end], value != start):
             return data.count("\n", 0, start) + 1
     return None
@@ -321,37 +330,147 @@ def parents_hold(repo: str, parents, objects: bool = False):
     """A `present(text, field)` for `added_token_line`: whether the tree of any of `parents` holds `text`, so a
     token moved, copied or reformatted from what a parent already had passes. A JSON Web Token or `sk-` key may sit
     anywhere there; a `refresh_token` value (`field`) counts only inside a `refresh_token` field of a parent's
-    file, never as loose text. With no parent nothing does."""
+    file, never as loose text. With no parent nothing does.
+
+    `present.prime(keys)` looks up many texts at once: one `git grep` over every parent, its patterns in a file
+    (token text never goes on a command line), and one `git cat-file --batch` for the files it names. Each file
+    is read and parsed once per check, so the git work does not grow with the number of texts."""
     parents = [parent for parent in parents if FULL_ID.fullmatch(str(parent))]
     seen: dict = {}
+    blobs: dict = {}  # `<commit>:<path>` -> (its bytes, the set of its `refresh_token` field values)
+
+    def lookup(keys) -> None:
+        wanted = {key for key in keys if key not in seen}
+        for key in wanted:
+            seen[key] = False
+        texts = {text for text, _field in wanted if _searchable(text)}
+        if not texts or not parents:
+            return
+        names = _grep_names(repo, parents, texts, objects)
+        _read_blobs(repo, [name for name in names if name not in blobs], blobs, objects)
+        for text, field in wanted:
+            if text in texts:
+                encoded = text.encode()
+                seen[(text, field)] = any(text in blobs[name][1] if field else encoded in blobs[name][0]
+                                          for name in names)
 
     def present(text: str, field: bool = False) -> bool:
         if (text, field) not in seen:
-            seen[(text, field)] = bool(text) and "\n" not in text and "\0" not in text and \
-                len(text) <= TOKEN_SEARCH_LIMIT and \
-                any(_tree_holds(repo, parent, text, objects, field) for parent in parents)
+            lookup([(text, field)])
         return seen[(text, field)]
+    present.prime = lookup
     return present
 
 
-def _tree_holds(repo: str, commit: str, text: str, objects: bool, field: bool = False) -> bool:
-    found = _git("-C", repo, "grep", "-F", "-l", "-z", "--full-name", "--no-textconv", "-e", text, commit, "--",
-                 check=False, objects=objects)
+def _searchable(text: str) -> bool:
+    return bool(text) and "\n" not in text and "\0" not in text and \
+        len(text) <= TOKEN_SEARCH_LIMIT
+
+
+def _grep_names(repo: str, commits: list[str], texts, objects: bool) -> list[str]:
+    """The `<commit>:<path>` names of the files in `commits` holding any of `texts`. The patterns reach git only
+    through a pattern file (see `_pattern_file`). Any failure raises CheckError, so the exemption fails closed."""
+    with _pattern_file(texts) as patterns:
+        found = _git("-C", repo, "grep", "-F", "-l", "-z", "--full-name", "--no-textconv", "-f", patterns,
+                     *commits, "--", check=False, objects=objects)
     if found.returncode not in (0, 1):
         raise CheckError("git grep failed: " + util.redact(found.stderr.strip()))
-    names = [name for name in found.stdout.split("\0") if name]
-    if not field:
-        return bool(names)
-    for name in names:
-        # `name` is `<commit>:<path>` as git grep names a match in a tree.
+    return list(dict.fromkeys(name for name in found.stdout.split("\0") if name))
+
+
+PATTERN_FILE = "patterns"
+
+
+@contextlib.contextmanager
+def _pattern_file(texts):
+    """A file holding `texts`, one per line: created exclusively and without following links, mode 0600, in a
+    new temporary folder with mode 0700 owned by this user. The file and the folder are removed afterwards,
+    whatever happened. A failure to make or write them is a CheckError."""
+    import tempfile
+    folder = path = None
+    try:
+        try:
+            folder = tempfile.mkdtemp(prefix="ygg-token-search-")
+            info = os.lstat(folder)
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+                raise CheckError("the token search folder " + folder + " is not a private folder of this user")
+            path = os.path.join(folder, PATTERN_FILE)
+            descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+                os.fchmod(handle.fileno(), 0o600)
+                handle.write("".join(text + "\n" for text in sorted(texts)))
+        except OSError as error:
+            raise CheckError("cannot write the token search pattern file: " + (error.strerror or "error"))
+        yield path
+    finally:
+        _remove_pattern_folder(folder, path)
+
+
+def _remove_pattern_folder(folder, path) -> None:
+    """Remove the pattern file, then its folder. Only a confirmed absence counts as removed: any other unlink
+    failure, and a follow-up inspection that cannot decide, fail the check (no exemption), named without the
+    file's contents; an empty folder left behind holds nothing."""
+    if path:
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        except OSError as error:
+            try:
+                os.lstat(path)
+            except FileNotFoundError:
+                return _remove_folder(folder)
+            except OSError:
+                pass
+            raise CheckError("cannot remove the token search pattern file " + path + ": " +
+                             (error.strerror or "error"))
+    _remove_folder(folder)
+
+
+def _remove_folder(folder) -> None:
+    if folder:
+        try:
+            os.rmdir(folder)
+        except OSError:
+            pass
+
+
+def _parse_blob(data: bytes) -> tuple:
+    """A parent file's bytes and the set of its `refresh_token` field values (lane-check shapes only)."""
+    text = data.decode("utf-8", "replace")
+    return data, {text[value:end] for start, value, end in util.secret_spans(text, keys=False, wide=False)
+                  if value != start}
+
+
+def _read_blobs(repo: str, names: list[str], blobs: dict, objects: bool) -> None:
+    """Read and parse `names` into `blobs`: one `git cat-file --batch` for them all (a name holding a line break,
+    which the batch format cannot carry, is read on its own)."""
+    for name in [name for name in names if "\n" in name or "\r" in name]:
         blob = _git("-C", repo, "cat-file", "blob", name, binary=True, check=False, objects=objects)
         if blob.returncode != 0:
-            raise CheckError("cannot read a file of " + commit[:12])
-        data = blob.stdout.decode("utf-8", "replace")
-        spans = util.secret_spans(data, keys=False)
-        if any(value != start and data[value:end] == text for start, value, end in spans):
-            return True
-    return False
+            raise CheckError("cannot read a file of " + name.split(":", 1)[0][:12])
+        blobs[name] = _parse_blob(blob.stdout)
+    batch = [name for name in names if name not in blobs]
+    if not batch:
+        return
+    out = _git("-C", repo, "cat-file", "--batch", binary=True, check=False, objects=objects,
+               stdin="".join(name + "\n" for name in batch).encode())
+    if out.returncode != 0:
+        raise CheckError("cannot read the files of a parent commit")
+    data, at = out.stdout, 0
+    for name in batch:
+        header_end = data.find(b"\n", at)
+        header = data[at:header_end].split() if header_end >= 0 else []
+        if len(header) != 3 or header[1] != b"blob":
+            raise CheckError("cannot read a file of " + name.split(":", 1)[0][:12])
+        # The size is ASCII digits only (int() would also take a sign, spaces or underscores), and the blob
+        # with its closing line break must lie inside what git wrote.
+        size = int(header[2]) if re.fullmatch(rb"[0-9]+", header[2]) else -1
+        end = header_end + 1 + size
+        if size < 0 or data[end:end + 1] != b"\n":
+            raise CheckError("cannot read a file of " + name.split(":", 1)[0][:12])
+        blobs[name] = _parse_blob(data[header_end + 1:end])
+        at = end + 1
 
 
 def touched_problem(path: str, allow_ci: bool = False, allow_hooks: bool = False,
@@ -448,6 +567,12 @@ def entry_problems(repo: str, raw: str, rules: Rules, exclude=(), owns=None, obj
             continue
         # A path shaped like a secret is never repeated in a message (stderr and logs).
         shown = "(a path shaped like a secret)" if _secret(name) else name
+        if "\r" in name:
+            # A carriage return in a name is refused outright, fail closed (v1.1.2): a reader in text mode turns
+            # it into a line feed and looks up another path, which once let such a file leave the freeze.
+            problems.append(shown.replace("\r", "\\r").replace("\n", "\\n") +
+                            ": a path name holding a carriage return can't be checked; rename it")
+            continue
         owner = frozen.get(name)
         # `owns(owner)`: the commit under check is part of the owner's own accepted history (re-check only).
         if owner and owner not in exclude and not (owns and owns(owner)):
@@ -561,8 +686,14 @@ def _commit_entries(repo: str, sha: str) -> str:
     common = ("-r", "--raw", "-z", "--no-renames", "--no-ext-diff", "--full-index", "--no-abbrev",
               "--diff-filter=ACMTD")
     if not parents:
-        return _git("-C", repo, "diff-tree", "--root", *common, sha, objects=True)
-    return _git("-C", repo, "diff-tree", *common, parents[0], sha, objects=True)
+        return _names_kept(_git("-C", repo, "diff-tree", "--root", *common, sha, binary=True, objects=True))
+    return _names_kept(_git("-C", repo, "diff-tree", *common, parents[0], sha, binary=True, objects=True))
+
+
+def _names_kept(output: bytes) -> str:
+    """A `-z` listing read as bytes and decoded as UTF-8 without newline translation, so every path keeps its
+    exact name, a carriage return included; text mode would turn a CR into an LF."""
+    return output.decode("utf-8")
 
 
 def _listed(output: str) -> list[tuple[str, list[str]]]:
@@ -634,8 +765,8 @@ def _entries(repo: str, rev: str, paths) -> dict:
     if not paths:
         return found
     listed = _git("--literal-pathspecs", "-C", repo, "ls-tree", "-r", "-z", "--full-tree", rev, "--",
-                  *sorted(paths), check=False, objects=True)
-    for record in (listed.stdout.split("\0") if listed.returncode == 0 else []):
+                  *sorted(paths), binary=True, check=False, objects=True)
+    for record in (_names_kept(listed.stdout).split("\0") if listed.returncode == 0 else []):
         if "\t" not in record:
             continue
         meta, path = record.split("\t", 1)
@@ -761,8 +892,8 @@ def staged_problems(repo: str = ".") -> list[str]:
     except (CheckError, util.YggError, OSError, ValueError) as error:
         rules._frozen = {}
         context.append("the accepted packages can't be read: " + str(getattr(error, "message", error)))
-    raw = _git("-C", root, "diff", "--cached", "--raw", "-z", "--no-renames", "--no-ext-diff", "--full-index",
-               "--no-abbrev", "--diff-filter=ACMTD")
+    raw = _names_kept(_git("-C", root, "diff", "--cached", "--raw", "-z", "--no-renames", "--no-ext-diff",
+                           "--full-index", "--no-abbrev", "--diff-filter=ACMTD", binary=True))
     return entry_problems(root, raw, rules, parents=_staged_parents(root)) + context
 
 
@@ -800,6 +931,7 @@ def transaction_problems(lines: str, repo: str = ".") -> list[str]:
     """The lane branch may not move to a commit that doesn't contain the lane's newest accepted commit."""
     root, project, _ = _where(repo)
     problems = []
+    zero = None
     for line in lines.splitlines():
         parts = line.split()
         if len(parts) != 3:
@@ -808,21 +940,25 @@ def transaction_problems(lines: str, repo: str = ".") -> list[str]:
         match = LANE_BRANCH.match(ref)
         if not match or not ref.startswith("refs/heads/"):
             continue
+        zero = zero or util.zero_id(root)  # read once, and only for a line that moves a lane branch
         from . import lanedrop
         back = lanedrop.history_problem(match[1], root, new, home_objects=_objects(root))  # A11.1 AC-12
         if back:
             problems.append(back)
         mapped = _CLONES.get(str(root)) or {}
-        if mapped and new != ZERO:
+        if mapped and new != zero:
             # In a clone, `--no-verify` skips pre-commit and commit-msg but not this hook: the lane check runs
             # over the commits the move adds (v1.1.1), under the record's own project and lane.
             problems += added_commit_problems(root, str(mapped["record"].get("_project") or match[1]),
                                               str(mapped.get("lane") or match[2]), parts[0], new)
+        elif not mapped and parts[0] == zero and new != zero:
+            # A new lane ref in a worktree lane (v1.1.2): the commits it adds beyond main get the same check.
+            problems += added_commit_problems(root, match[1], match[2], parts[0], new)
         newest = newest_accepted(match[1], match[2], root)
         if newest is None:
             continue
         package, sha = newest
-        if new == ZERO or not _is_ancestor(root, sha, new):
+        if new == zero or not _is_ancestor(root, sha, new):
             problems.append("the lane must keep " + package + "'s accepted commit")
     return problems
 
@@ -831,8 +967,8 @@ def added_commit_problems(root: str, project: str, lane: str, old: str, new: str
     """The lane check over the commits a lane-branch move in a registered clone adds: those not reachable from
     the old value or from what the home already holds (its lane head and main), each against the staged-change
     rules, the freeze and the message rules."""
-    home = clone_home(root)
-    excluded = [] if old == ZERO else [old]
+    home = _refs(root)
+    excluded = [] if old == util.zero_id(home) else [old]
     branch = "refs/heads/ygg/" + project + "/lane/" + lane
     for ref in (branch, "refs/heads/main"):
         found = _git("-C", home, "rev-parse", "--verify", "--quiet", ref + "^{commit}", check=False)
@@ -875,16 +1011,32 @@ def range_problems(repo: str, base: str, tip: str, allow_ci: bool = False,
     for sha, parents in _listed(listed):
         main = _recorded_main(syncs.get(sha))
         if len(parents) == 2 and main in trusted and main in parents:
-            extra = _sync_extra(repo, sha, objects=True)
-            found = entry_problems(repo, extra, rules, objects=True, parents=parents) if extra is not None else \
-                ["a recorded sync merge can't be re-merged"]
+            try:
+                extra = recorded_sync_extra(repo, sha)
+                found = entry_problems(repo, extra, rules, objects=True, parents=parents) if extra is not None \
+                    else ["a recorded sync merge can't be re-merged"]
+            except NotVerified as why:
+                found = ["this sync can't be checked inside the sandbox (" + str(why) + "); it is checked again "
+                         "when the work is received"]
         else:
-            raw = _git("-C", repo, "diff-tree", "-r", "-m", "--root", "--raw", "-z", "--no-renames",
-                       "--no-ext-diff", "--full-index", "--no-abbrev", "--diff-filter=ACMTD", sha, objects=True)
+            raw = _names_kept(_git("-C", repo, "diff-tree", "-r", "-m", "--root", "--raw", "-z", "--no-renames",
+                                   "--no-ext-diff", "--full-index", "--no-abbrev", "--diff-filter=ACMTD", sha,
+                                   binary=True, objects=True))
             found = entry_problems(repo, raw, rules, objects=True, parents=parents)
             found += text_problems(_git("-C", repo, "log", "-1", "--format=%B", sha, objects=True), rules.terms)
         problems += [sha[:12] + ": " + problem for problem in found]
     return problems
+
+
+def recorded_sync_extra(repo: str, sha: str) -> str | None:
+    """What a recorded sync merge holds beyond re-merging its parents, read by the route the caller may take.
+    Inside the sandbox nothing may be written, so every reader there takes the write-free route, which raises
+    NotVerified for a case it can't settle from listings; on the host (merge checks) the private-folder re-merge
+    settles every case. Every reader of a recorded sync goes through here, so none reaches the host route from
+    inside the sandbox."""
+    if util.is_write_free():
+        return _sandbox_sync_extra(repo, sha, objects=True)
+    return _sync_extra(repo, sha, objects=True)
 
 
 def _recorded_main(record) -> str:
@@ -945,16 +1097,161 @@ def _identity_problems(repo: str, sha: str) -> list[str]:
 
 
 def _sync_extra(repo: str, sha: str, objects: bool = False) -> str | None:
-    """For a recorded sync merge: the raw diff of what it holds beyond re-merging its two parents."""
+    """For a recorded sync merge: the raw diff of what it holds beyond re-merging its two parents. The re-merge
+    writes its trees and blobs into a private object folder (`_private_objects`), so no new object or ref is ever
+    written into the checked repository. Git may refresh the time stamp of an object the repository already
+    holds; that is allowed, as it adds no object and changes no content."""
     parents = _git("-C", repo, "rev-list", "--parents", "-n", "1", sha, objects=objects).split()[1:]
     if len(parents) != 2:
         return None
-    merged = _git("-C", repo, "merge-tree", "--write-tree", parents[0], parents[1], check=False, objects=objects)
-    tree = merged.stdout.split("\n", 1)[0].strip() if merged.returncode == 0 else ""
-    if not tree:
-        return None
-    return _git("-C", repo, "diff-tree", "-r", "--raw", "-z", "--no-renames", "--no-ext-diff", "--full-index",
-                "--no-abbrev", "--diff-filter=ACMTD", tree, sha + "^{tree}", objects=objects)
+    with _private_objects(repo, objects) as store:
+        merged = _git("-C", repo, "merge-tree", "--write-tree", parents[0], parents[1], check=False,
+                      objects=objects, store=store)
+        tree = merged.stdout.split("\n", 1)[0].strip() if merged.returncode == 0 else ""
+        if not tree:
+            return None
+        return _names_kept(_git("-C", repo, "diff-tree", "-r", "--raw", "-z", "--no-renames", "--no-ext-diff",
+                                "--full-index", "--no-abbrev", "--diff-filter=ACMTD", tree, sha + "^{tree}",
+                                binary=True, objects=objects, store=store))
+
+
+@contextlib.contextmanager
+def _private_objects(repo: str, objects: bool):
+    """GIT_OBJECT_DIRECTORY and GIT_ALTERNATE_OBJECT_DIRECTORIES for git processes that may write objects: new
+    objects go to a new private temporary folder (0700, this user's), and the repository's own objects (and, for a
+    registered clone, the home's) are read as alternates. The folder is removed afterwards. Any failure to set it
+    up or remove it is a CheckError, so the check fails closed."""
+    import shutil
+    import tempfile
+    try:
+        folder = tempfile.mkdtemp(prefix="ygg-merge-objects-")
+    except OSError as error:
+        raise CheckError("cannot make a private object folder for the sync re-merge: " + (error.strerror or "error"))
+    try:
+        info = os.lstat(folder)
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+            raise CheckError("the sync re-merge object folder " + folder + " is not a private folder of this user")
+        own = _git("-C", repo, "rev-parse", "--path-format=absolute", "--git-path", "objects", check=False,
+                   objects=objects)
+        own_path = own.stdout.strip() if own.returncode == 0 else ""
+        if not own_path or not os.path.isabs(own_path) or not os.path.isdir(own_path):
+            raise CheckError("cannot find the object folder of " + repo + " for the sync re-merge")
+        home = _objects(repo) if objects else None
+        alternates = [own_path] + ([str(home)] if home else [])
+        yield {"GIT_OBJECT_DIRECTORY": folder,
+               "GIT_ALTERNATE_OBJECT_DIRECTORIES": ":".join(util.c_quoted(path) for path in alternates)}
+    finally:
+        try:
+            shutil.rmtree(folder)
+        except FileNotFoundError:
+            pass
+        except OSError as error:
+            raise CheckError("cannot remove the sync re-merge object folder " + folder + ": " +
+                             (error.strerror or "error"))
+
+
+class NotVerified(Exception):
+    """A recorded sync merge that the write-free reader can't settle from listings alone; the message names the
+    condition."""
+
+
+def _sandbox_sync_extra(repo: str, sha: str, objects: bool = False) -> str:
+    """`_sync_extra` for a reader that writes nothing (the lane check, the push guard and the hook aliases inside
+    the sandbox): what a recorded sync merge holds beyond its two parents' changes, as `git diff --raw -z`
+    entries whose new side is the merge's own. It reads listings only (`rev-list`, `merge-base`, `diff-tree`)
+    and runs no file merge, so no merge driver, attribute or temporary file is ever involved. Against the
+    parents' one merge base, each path's entry in the merge must be the value both parents agree on, or the
+    value of the one side that changed it. A path both sides changed in different ways, a criss-cross merge
+    base, or no merge base raises NotVerified, which the reader turns into a refusal; the trusted re-check
+    settles those cases when the work is received. Every listing is read as bytes and each path is compared by
+    its raw bytes, so names that differ only in a carriage return or a line feed stay distinct."""
+    parents = _ids(_git("-C", repo, "rev-list", "--parents", "-n", "1", sha, binary=True, objects=objects))[1:]
+    if len(parents) != 2:
+        raise NotVerified("not a merge of two parents")
+    found = _git("-C", repo, "merge-base", "--all", parents[0], parents[1], binary=True, check=False,
+                 objects=objects)
+    bases = _ids(found.stdout) if found.returncode == 0 else []
+    if len(bases) != 1:
+        raise NotVerified("criss-cross merge base: its parents have " + str(len(bases)) + " merge bases" if bases
+                          else "its parents have no merge base")
+    base = bases[0]
+    ours, theirs, merged = (_changes(repo, base, commit, objects) for commit in (parents[0], parents[1], sha))
+    wanted = {}
+    for path in sorted(set(ours) | set(theirs)):
+        was = (ours.get(path) or theirs.get(path))[0]
+        mine = ours[path][1] if path in ours else was
+        other = theirs[path][1] if path in theirs else was
+        if mine == other or other == was:
+            wanted[path] = was, mine
+        elif mine == was:
+            wanted[path] = was, other
+        else:
+            _both_changed(path, was, mine, other)
+    zero = "0" * len(base)
+    raw = []
+    for path in sorted(set(wanted) | set(merged)):
+        # A path neither parent changed keeps the base's value.
+        was, want = wanted[path] if path in wanted else (merged[path][0], merged[path][0])
+        now = merged[path][1] if path in merged else was
+        if now == want:
+            continue
+        status = "A" if want is None else "D" if now is None else "M" if want[0][:2] == now[0][:2] else "T"
+        raw.append(":" + (want[0] if want else "000000") + " " + (now[0] if now else "000000") + " " +
+                   (want[1] if want else zero) + " " + (now[1] if now else zero) + " " + status + "\0" +
+                   _exact_name(path) + "\0")
+    return "".join(raw)
+
+
+def _ids(output: bytes) -> list[str]:
+    """The object ids in a `rev-list` or `merge-base` listing read as bytes."""
+    ids = output.decode("ascii", "replace").split()
+    if not all(FULL_ID.fullmatch(value) for value in ids):
+        raise CheckError("unexpected git output in the sync re-merge")
+    return ids
+
+
+def _exact_name(path: bytes) -> str:
+    """A path as the entry checks read it, decoded exactly; a name that isn't UTF-8 can't be, so it refuses."""
+    try:
+        return path.decode("utf-8")
+    except UnicodeDecodeError:
+        raise NotVerified("a path name that isn't UTF-8 changed") from None
+
+
+def _changes(repo: str, base: str, commit: str, objects: bool) -> dict:
+    """path -> (value at the base, value at `commit`) for each path `commit` changes; a value is (mode, id), or
+    None for an absent path."""
+    fields = _git("-C", repo, "diff-tree", "-r", "-z", "--raw", "--no-renames", "--no-ext-diff", "--full-index",
+                  "--no-abbrev", base, commit, binary=True, objects=objects).split(b"\0")
+    if fields[-1:] != [b""] or len(fields) % 2 != 1:
+        raise CheckError("unexpected diff-tree output in the sync re-merge")
+    changes = {}
+    for index in range(0, len(fields) - 1, 2):
+        meta = fields[index].decode("ascii", "replace").split()
+        if len(meta) != 5 or not meta[0].startswith(":"):
+            raise CheckError("unexpected diff-tree output in the sync re-merge")
+        path = fields[index + 1]
+        if path in changes:
+            raise NotVerified(_shown(path) + " is listed twice by git diff-tree")
+        old = None if meta[4] == "A" else (meta[0][1:], meta[2])
+        changes[path] = (old, None if meta[4] == "D" else (meta[1], meta[3]))
+    return changes
+
+
+def _shown(path: bytes) -> str:
+    name = path.decode("utf-8", "replace")
+    return "(a path shaped like a secret)" if _secret(name) else name
+
+
+def _both_changed(path: bytes, was, mine, other):
+    """Refuse a path both parents changed in different ways, naming how."""
+    if was is None:
+        raise NotVerified(_shown(path) + " added on both sides")
+    if mine is None or other is None:
+        raise NotVerified(_shown(path) + " deleted or renamed on one side and changed on the other")
+    if not all(value[0] in ("100644", "100755") for value in (was, mine, other)):
+        raise NotVerified(_shown(path) + " is a link or a submodule changed on both sides")
+    raise NotVerified(_shown(path) + " changed on both sides")
 
 
 def recheck_problems(project: str, lane: str, repo: str, packages, head: str | None = None,

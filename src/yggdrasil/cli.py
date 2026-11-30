@@ -12,6 +12,59 @@ from .util import YggError
 
 
 class Parser(argparse.ArgumentParser):
+    def __init__(self, *args, **kwargs):
+        # An abbreviated long option is a usage error: `--body-fi` never stands for `--body-file`.
+        kwargs["allow_abbrev"] = False
+        super().__init__(*args, **kwargs)
+
+    def parse_known_args(self, args=None, namespace=None):
+        # A verb's own parser names an unknown option before any missing required option, so `--body-fi` is
+        # reported as unrecognised instead of as a missing `--body-file`.
+        if args is not None and not any(isinstance(a, argparse._SubParsersAction) for a in self._actions):
+            unknown = [value for value in self._checked(args) if self._unknown_option(value)]
+            if unknown:
+                self.error("unrecognized arguments: " + " ".join(unknown))
+        return super().parse_known_args(args, namespace)
+
+    def _checked(self, args) -> list:
+        """The words this parser itself reads as options or their values: those before `--` and, when a positional
+        takes the rest of the line (`argparse.REMAINDER`, as `ygg test alert`'s fields and the lane hook's
+        arguments do), those before that positional starts. From there on every word, an option-shaped one
+        included, belongs to the positional and goes to argparse unchecked."""
+        positionals = [a for a in self._actions if not a.option_strings]
+        before = next((n for n, a in enumerate(positionals) if a.nargs == argparse.REMAINDER), None)
+        checked, seen, skip = [], 0, 0
+        for value in args:
+            if before is not None and seen >= before and not skip:
+                break  # the rest belongs to the positional that takes it
+            if not isinstance(value, str):
+                continue
+            if skip:
+                skip -= 1
+                continue
+            if value == "--":
+                break
+            if value.startswith("-") and value != "-":
+                checked.append(value)
+                action = self._option_string_actions.get(value)
+                if action is not None and (action.nargs is None or isinstance(action.nargs, int)):
+                    skip = 1 if action.nargs is None else action.nargs  # its values, which may start with a dash
+                continue
+            seen += 1
+        return checked
+
+    def _unknown_option(self, value: str) -> bool:
+        """Whether argparse reads `value` as an option this parser doesn't have. It asks argparse's private
+        `_parse_optional`, whose answer is one (action, ...) tuple on Python 3.12 and a list of them from 3.13.
+        Any other answer, or a failure, is False: argparse's own parsing then reports the problem (abbreviations
+        stay refused by `allow_abbrev=False`), only possibly in a different order."""
+        try:
+            found = self._parse_optional(value)
+        except Exception:
+            return False
+        first = found[0] if isinstance(found, list) and len(found) == 1 else found
+        return isinstance(first, tuple) and bool(first) and first[0] is None
+
     def error(self, message):
         raise YggError(util.EXIT_USAGE, self.prog + ": " + message)
 
@@ -300,6 +353,8 @@ def dispatch(args) -> tuple[int, str]:
         from . import t3
         return 0, t3.settle(args.project_id, args.settle_as)
     if command == "send":
+        if args.kind is not None:
+            ratatoskr.check_kind(args.kind)  # before the body file is read, on every path (v1.1.2)
         if args.body is None:
             args.body = commands.read_body_file(args.body_file)
         if args.sender is not None and args.kind is None:
@@ -392,7 +447,8 @@ def dispatch(args) -> tuple[int, str]:
         from . import status
         data = status.build_status()
         # Status shows configured values (delivery defaults among them): token-shaped strings never print.
-        return 0, util.redact((json.dumps(data, indent=2) + "\n") if args.json else status.human(data))
+        # Each value is redacted on its own, so a quote in one value never reaches into the next (v1.1.2).
+        return 0, util.json_text(data, indent=2) + "\n" if args.json else status.human(util.redact_data(data))
     if command == "pending":
         from . import pending
         data = pending.build()
@@ -593,7 +649,7 @@ def _error_text(error: YggError, command) -> str:
 
 def _relayed_unread_check() -> None:
     """A Codex agent gets no inbox notice, so a relayed `wp ready` or `wp complete` waits on every message it has
-    not acknowledged, the ones given at reservation included (v1.1.1, CB-08; A11 AC-92's prompt line)."""
+    not acknowledged, the ones given at reservation included (v1.1.1; A11 AC-92's prompt line)."""
     from . import hooks
     node = util.env("YGG_NODE") or ""
     refusal = hooks.unread_refusal(node, hooks.unread_counts(node, None))
@@ -635,6 +691,9 @@ def main(argv=None) -> int:
         if not args.command:
             build().print_help()
             return 1
+        if args.command in ("lane-check", "push-guard") or \
+                (args.command == "hook" and getattr(args, "action", None) in ("lane-pre-commit", "lane-commit-msg")):
+            util.set_read_only()  # sandbox-local readers, the two retained hook aliases too, write nothing (v1.1.2)
         if args.command == "demo":
             # The user-only guard reads only the environment and the working folder; after it the demo reads
             # nothing of the user's (no config, state or tracker call in this process).
@@ -645,6 +704,8 @@ def main(argv=None) -> int:
         if args.command not in NO_PREVALIDATION and not (args.command == "config"):
             from . import config
             config.validate(check_plugins=True, scan_tracker=args.command not in SAFETY_COMMANDS)
+            from .commands import migrate_approved_remotes
+            migrate_approved_remotes(args.command)  # an older approval's credentialed remote URL (v1.1.2)
         code, output = dispatch(args)
         if output:
             sys.stdout.write(output)

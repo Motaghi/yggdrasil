@@ -51,7 +51,7 @@ Every session in the tree is a **node** with an id. Ids are lower-case letters, 
 Nodes send messages through Yggdrasil's own message command (`ygg send`, called Ratatoskr). Every message, delivered or refused, is logged. `ygg send` enforces these rules:
 
 - A node may message its parent, its own children and its siblings (nodes with the same parent). Nothing else.
-- A team lead talks to its own workers, never another team lead's workers.
+- A team lead talks only to its own workers.
 - Project managers in the same domain may message each other. Across domains they may not.
 - Only the main session can carry material from one domain to another, and only with your approval or a standing permission you gave (`ygg relay grant`), which you can withdraw (`ygg relay revoke`). A relay is detected when the message names the original with `--relay-of`; quoted text without it is not detected.
 - Programme reviewers send no messages.
@@ -69,7 +69,7 @@ The conductor is a plain program with no AI in it. You run it with `ygg conducto
 
 It starts each node at most once at a time. A message that arrives while a node is running wakes it again after the run ends. By default there is no fixed limit on how many sessions run at once (`max_concurrent_sessions` sets one); the conductor checks the computer's load before each start and holds new sessions while load is high. One tick also stops after a set number of starts or a set time, whichever comes first (see [Configuration](configuration.md)).
 
-The conductor also watches for sessions that have gone quiet. A session that has died is restarted from its records, up to a retry limit. A session that is alive but silent for too long is flagged, not restarted. Stalled sessions are reported together in one alert.
+The conductor also watches for sessions that have gone quiet. A session that has died is restarted from its records, up to a retry limit. A session that is alive but silent for too long is flagged and left running. Stalled sessions are reported together in one alert.
 
 ## Disposable sessions, rebuilt from the tracker
 

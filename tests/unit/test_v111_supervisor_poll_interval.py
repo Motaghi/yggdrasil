@@ -9,7 +9,7 @@ import signal
 import subprocess
 import sys
 
-from test_round2 import world  # noqa: F401  (fixture)
+from test_fixes_02 import world  # noqa: F401  (fixture)
 
 
 def test_supervisor_without_relay_turns_every_tenth_of_a_second(world, monkeypatch):

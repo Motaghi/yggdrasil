@@ -171,7 +171,7 @@ _PLANNING_STATES = ("initiating", "pid-ready", "pid-rejected")
 def pid_status_text(project: str) -> str:
     """For the PM once the user approved the PID: say so. A PM session starts fresh, and without this it took the
     project for unplanned, wrote the PID again and marked it ready, which sent an approved project back to waiting
-    for approval on every wake (pilot 2 run 4)."""
+    for approval on every wake (found in a trial run)."""
     from .commands import approved_pid
     approved = approved_pid(project)
     if approved is None or (tracker.project(project) or {}).get("state") in _PLANNING_STATES:
@@ -205,7 +205,7 @@ def _returned_by(issue, review: dict) -> bool:
 def open_findings_text(project: str, lane: str | None = None) -> str:
     """The findings of every package its newest review sent back (state `authorised` after a revise), for its team
     lead (`lane`) or for the PM (every lane). The `review` message that carried them is gone from the inbox once
-    acknowledged, so a later session would otherwise not know what to fix (pilot 2 run 3)."""
+    acknowledged, so a later session would otherwise not know what to fix (found in a trial run)."""
     blocks = []
     for issue in tracker.issues(project):
         if issue.get("state") != "authorised":

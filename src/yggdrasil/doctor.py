@@ -54,7 +54,8 @@ def report() -> dict:
     return {"tracker": {"active": tracker.selected(), "options": trackers},
             "launcher": {"active": str(config.get("launcher", "headless") or "headless"), "options": launchers},
             "leak_check": {"denylist": util.redact(str(util.redact_profile(denylist))) if denylist else None},
-            "codex_sign_in": codexsignin.doctor_report()}
+            # Through the relay the child lacks the conductor's keys: the relay judged the route for it.
+            "codex_sign_in": codexsignin.relayed_report() or codexsignin.doctor_report()}
 
 
 def show(as_json: bool) -> str:

@@ -7,7 +7,7 @@ import pytest
 
 from yggdrasil import util
 from yggdrasil.util import YggError
-from test_round2 import clear_caches, world  # noqa: F401  (fixture and helper)
+from test_fixes_02 import clear_caches, world  # noqa: F401  (fixture and helper)
 
 PID_READY_REASON = "pid-ready is only for a new, rejected or replanned PID"
 

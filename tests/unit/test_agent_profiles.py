@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 import yaml
 from test_agent_permissions import RULE, _abs, _config, _git, lane  # noqa: F401  (shared fixtures)
-from test_round2 import clear_caches, world  # noqa: F401  (shared fixture)
+from test_fixes_02 import clear_caches, world  # noqa: F401  (shared fixture)
 
 from yggdrasil import util
 
@@ -371,7 +371,7 @@ def test_the_profiles_denylist_is_the_lane_checks_denylist(world, lane_repo, tmp
 def test_a_claude_code_senior_user_is_told_the_shape_its_guard_allows(world, monkeypatch):
     """Its working folder is the testing checkout and its guard refuses `git -C`, so the prompt names neither."""
     import sys
-    from test_round3 import receipt_file
+    from test_fixes_03 import receipt_file
     from yggdrasil import launcher, state, tracker
     seen_file = world / "seen.json"
     fake = world / "claude"

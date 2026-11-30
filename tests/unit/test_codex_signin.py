@@ -811,11 +811,12 @@ def test_doctor_judges_an_unsafe_lock_as_no_login(world):
     assert os.path.islink(folder / "auth.lock")
 
 
-def test_doctor_names_an_unsafe_lease_file_but_keeps_the_login(world):
+def test_doctor_judges_an_unsafe_lease_file_as_no_login(world):
+    # Since v1.1.2 every lock entry must be a regular file of the user's before the folder is used at all.
     folder = _plant(world)
     os.mkfifo(folder / ".ygg-sign-in.lock")
     route, detail = codexsignin.route({}, None, True)
-    assert route == "yggdrasil login"
+    assert route == "none"
     assert str(folder) + "/.ygg-sign-in.lock is not a regular file of yours" in detail
     assert stat.S_ISFIFO(os.lstat(folder / ".ygg-sign-in.lock").st_mode)
 
@@ -896,15 +897,16 @@ def test_the_alert_names_the_platform_for_a_reviewer_probed_elsewhere(world, mon
     assert codexsignin.status_lines() == ["codex sign-in: none (" + PLATFORM_STEP + ")"]
 
 
-def test_the_verbs_warn_with_the_platform_for_a_version_probed_elsewhere(world, monkeypatch, capfd):
+def test_the_verbs_warn_with_the_platform_for_any_version_on_linux(world, monkeypatch, capfd):
     _plant(world)
     monkeypatch.setenv("YGG_TEST_PLATFORM", "linux")
-    monkeypatch.setenv("YGG_TEST_CODEX_VERSION", "codex-cli 0.170.0")
-    code, out, err = _ygg(capfd, "codex", "status")
-    assert code == 0 and "Logged in using ChatGPT" in out
-    assert "ygg: " + PLATFORM_STEP in err
-    assert "this Codex version" not in err
-    monkeypatch.setenv("YGG_TEST_CODEX_VERSION", "codex-cli 0.171.0")
+    for version in ("codex-cli 0.170.0", "codex-cli 0.171.0"):
+        monkeypatch.setenv("YGG_TEST_CODEX_VERSION", version)
+        code, out, err = _ygg(capfd, "codex", "status")
+        assert code == 0 and "Logged in using ChatGPT" in out
+        assert "ygg: " + PLATFORM_STEP in err
+        assert "this Codex version" not in err
+    monkeypatch.setenv("YGG_TEST_PLATFORM", "darwin")
     code, _, err = _ygg(capfd, "codex", "status")
     assert "ygg: this Codex version is not probed for the shared sign-in" in err
 

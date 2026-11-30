@@ -8,3 +8,6 @@ __pycache__/
 
 # Runtime folders of the Codex builders acceptance suite (moved to the temp folder by tests/conftest.py)
 /tests/acceptance*/.scratch/
+
+# Written by a stub run of the v1.1.2 acceptance suite
+/tests/acceptance-v1-1-2/stub-run.json

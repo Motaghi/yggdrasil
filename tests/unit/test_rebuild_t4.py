@@ -3,8 +3,8 @@
 import json
 
 from yggdrasil import util
-from test_round2 import clear_caches, world  # noqa: F401  (shared fixture)
-from test_round3 import receipt_file
+from test_fixes_02 import clear_caches, world  # noqa: F401  (shared fixture)
+from test_fixes_03 import receipt_file
 
 
 def given(node, activation, *phases, **work):

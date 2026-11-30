@@ -6,7 +6,7 @@ import subprocess
 
 import pytest
 from test_agent_permissions import _config, _git  # noqa: F401
-from test_round2 import clear_caches, world  # noqa: F401  (shared fixture)
+from test_fixes_02 import clear_caches, world  # noqa: F401  (shared fixture)
 
 from yggdrasil import hooks
 

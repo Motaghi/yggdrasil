@@ -3,8 +3,8 @@
 import pytest
 
 from yggdrasil import util
-from test_round2 import clear_caches, world  # noqa: F401  (shared fixture)
-from test_round3 import receipt_file
+from test_fixes_02 import clear_caches, world  # noqa: F401  (shared fixture)
+from test_fixes_03 import receipt_file
 
 CAPACITY = [
     ("HTTP 429 Too Many Requests", "http-status"),  # the M1 fake launcher's capacity output

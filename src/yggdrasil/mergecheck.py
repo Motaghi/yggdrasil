@@ -6,13 +6,13 @@ integration SHA) as a background job, outside the journal lock. The job makes a 
 `main`, stages the merge of the integration head with trusted git (`git merge --no-commit --no-ff`), runs the
 optional `merge_check_setup` command from the approved PID, then the home's own pre-commit taken from main's
 tree (its repository-level `core.hooksPath` as main has it, else `.git/hooks/pre-commit`), with the profile
-timezone and the PATH in `merge_check_path`. This is the one place Yggdrasil runs a repository hook (ruling
-132). A pass belongs to its pair. On a pass the project enters `ready-to-merge` and raises `ygg-merge-ready`;
+timezone and the PATH in `merge_check_path`. This is the one place Yggdrasil runs a repository hook.
+A pass belongs to its pair. On a pass the project enters `ready-to-merge` and raises `ygg-merge-ready`;
 on a failure the PM gets a message with the output's last 40 lines and the user one `ygg-merge-check-failed`.
 `ygg merge main` (user-only) merges the integration branch into local `main` after a pass for the current pair;
 the project closes once main contains the integration head.
 
-A11.1 (rulings 137 and 138): a project leaves `ready-to-merge` when main or the integration head moves past
+A11.1: a project leaves `ready-to-merge` when main or the integration head moves past
 the pair that passed, or a later check fails (AC-07), and `ygg-merge-ready` isn't repeated while it is the
 project's last merge alert; a merge that clashes with main fails without running the project's checks, owes
 the PM nothing and tells the user plainly (AC-08); a lane merges only at its newest accepted head or through
@@ -191,7 +191,7 @@ def passed_for(project_id: str, current: tuple[str, str]) -> dict | None:
 
 
 def refuse_repo_count(project_id: str, header: dict) -> None:
-    """Amendment 29 (ruling 135): a git-repo or shared-tree PID names exactly one repo in v1.0. Called at
+    """A git-repo or shared-tree PID names exactly one repo in v1.0. Called at
     `ygg pid approve` before anything is written."""
     project = tracker.project(project_id) or {}
     if not is_git_project(project):
@@ -400,13 +400,86 @@ def _start(project_id: str, repo: str, current: tuple[str, str], seen: dict | No
     return data
 
 
-def _stop_job(data: dict) -> None:
+# What a running record's pid is now: the recorded job (the pid is alive and its start identity matches exactly),
+# uncertain (liveness can't be observed, or the pid is alive but the recorded or the live identity is missing,
+# unreadable or not a finite time), or gone (the pid has certainly exited, or a readable identity shows it now
+# belongs to another process).
+RUNNING, UNCERTAIN, GONE = "running", "uncertain", "gone"
+STOPPED = "stopped"  # what _stop_job reports when it signalled the verified job and saw it exit
+UNCERTAIN_KIND = "ygg-merge-check-uncertain"
+
+
+def _job_identity(data: dict) -> str:
     pid = data.get("pid")
-    if pid:
-        try:
-            os.killpg(int(pid), signal.SIGKILL)
-        except (ProcessLookupError, PermissionError, ValueError, OSError):
-            pass
+    alive = util.pid_state(pid)
+    if alive is None:
+        return UNCERTAIN
+    if not alive:
+        return GONE
+    recorded = data.get("process_started_at")
+    try:
+        live = util.process_start(pid)
+        if not recorded or live is None or not util.start_epochs(str(recorded)):
+            return UNCERTAIN
+        match = util.start_match(recorded, live)
+    except (ValueError, OverflowError, TypeError, OSError):
+        return UNCERTAIN
+    if match == "exact":
+        return RUNNING
+    return UNCERTAIN if match == "ambiguous" else GONE
+
+
+def _job_alive(data: dict) -> bool:
+    """Whether the record's job is verifiably running: its pid is alive with the recorded start identity."""
+    return _job_identity(data) == RUNNING
+
+
+STOP_SETTLE_SECONDS = 2.0  # how long a stop waits to see the recorded process gone
+
+
+def _stop_job(data: dict) -> str:
+    """Kill the record's job, only while the live process is verifiably that job, and say what happened:
+    `stopped` (the verified job was signalled and is now gone), `gone` (it had already exited, or its pid
+    belongs to another process now) or `uncertain` (its identity can't be confirmed, the signal failed, or the
+    process is still there after the signal). A pid whose identity is uncertain, or that another process took
+    over, is never signalled. Only `stopped` and `gone` let a caller hand the record to a new owner or start
+    another check; `uncertain` keeps the old job's ownership.
+
+    The signal follows the group the process actually runs in: a background job leads its own group, so the
+    group is killed; a foreground `ygg merge check` runs in its caller's group, so only that process is. A
+    missing pid or group at the signal proves nothing about the recorded process by itself, so after any signal
+    attempt the record's process is looked at again, and only a confirmed exit counts."""
+    identity = _job_identity(data)
+    if identity != RUNNING:
+        return identity
+    pid = int(data["pid"])
+    signalled = True
+    try:
+        if os.getpgid(pid) == pid:
+            os.killpg(pid, signal.SIGKILL)
+        else:
+            os.kill(pid, signal.SIGKILL)  # never the caller's group: that holds the user's own shell
+    except ProcessLookupError:
+        signalled = False  # the pid or group was missing at that moment; the record's process is looked at below
+    except (PermissionError, ValueError, OSError):
+        return UNCERTAIN
+    deadline = time.monotonic() + STOP_SETTLE_SECONDS
+    while _job_identity(data) != GONE:
+        if time.monotonic() >= deadline:
+            return UNCERTAIN
+        time.sleep(0.05)
+    return STOPPED if signalled else GONE
+
+
+def _report_uncertain(project_id: str, data: dict) -> None:
+    """Record once per check that its process can't be confirmed; the conductor tries again on later ticks."""
+    check_id = str(data.get("id"))
+    if any(row.get("kind") == UNCERTAIN_KIND and row.get("check") == check_id for row in state.alerts()):
+        return
+    state.alert(UNCERTAIN_KIND, "The merge check " + check_id + " of " + project_id + " has a live process, "
+                "process id " + str(data.get("pid")) + ", whose identity can't be confirmed, so Yggdrasil neither "
+                "stops it nor starts another check; it tries again on the next conductor tick.", project=project_id,
+                check=check_id, pid=data.get("pid"))
 
 
 def _cleanup_worktrees(repo: str) -> None:
@@ -592,8 +665,9 @@ def _project_step(project: dict) -> None:
         _close(project_id)  # rechecks under the lock
         return
     if not merged:
-        if data.get("state") == "running":
-            _stop_job(data)
+        if data.get("state") == "running" and _stop_job(data) == UNCERTAIN:
+            _report_uncertain(project_id, data)  # kept as it is: neither signalled nor cancelled while uncertain
+        elif data.get("state") == "running":
             cancelled = dict(data, state="cancelled", finished_at=util.iso())
             cancelled.pop("pid", None)
             cancelled.pop("process_started_at", None)
@@ -614,18 +688,29 @@ def _project_step(project: dict) -> None:
                 age = (util.now() - util.parse_time(str(started))).total_seconds() if started else 0.0
             except ValueError:
                 age = 0.0
-            alive = util.pid_alive(data.get("pid"))
+            identity = _job_identity(data)
+            if identity == UNCERTAIN:
+                _report_uncertain(project_id, data)
+                return
+            alive = identity == RUNNING
             if age > _timeout_seconds() or not alive:
-                _stop_job(data)
+                if _stop_job(data) == UNCERTAIN:
+                    _report_uncertain(project_id, data)
+                    return  # it keeps the record; a later tick tries again
                 _cleanup_worktrees(repo)
                 outcome = util.read_json(result_path(str(data.get("id"))), None)
                 if not (isinstance(outcome, dict) and outcome.get("state")):
                     outcome = {"state": "failed", "reason": _timeout_reason() if alive or age > _timeout_seconds()
                                else "the check stopped without a result", "finished_at": util.iso()}
+                # A job that is gone is recorded as failed and nothing new starts by itself: a setup or hook command
+                # it started may still be running in its own process group.
                 _finish(project, data, outcome)
             return
         else:
-            _stop_job(data)  # superseded: main or the integration head moved while it ran
+            # Superseded: main or the integration head moved while it ran.
+            if _stop_job(data) == UNCERTAIN:
+                _report_uncertain(project_id, data)
+                return  # no replacement while the old job may still be running
             _cleanup_worktrees(repo)
             data = {}
     if (data.get("main"), data.get("integration")) != current:
@@ -730,7 +815,7 @@ def _refuse_interrupted_cancel(project_id: str, lane: str) -> None:
 
 
 def _newest(repo: str, pending: list[tuple[str, str, str]]) -> str:
-    """The accepted commit that holds every other acceptance on the lane (ruling 137: earlier acceptances are
+    """The accepted commit that holds every other acceptance on the lane (earlier acceptances are
     contained in the newest). Refused when none does, since merging would mark a package merged whose work the
     merged head lacks."""
     shas = [sha for _, sha, _ in pending]
@@ -792,8 +877,9 @@ def check_verb(project_id: str, repo: str | None) -> str:
         existing = record(project_id)
         if existing.get("effects_pending"):
             _failure_effects(project, existing)  # a failure's message and alert are never lost to a new check
-        if existing.get("state") == "running":
-            _stop_job(existing)
+        if existing.get("state") == "running" and _stop_job(existing) == UNCERTAIN:
+            raise util.refuse("the merge check " + str(existing.get("id")) + " of " + project_id + " has a live "
+                              "process whose identity can't be confirmed; run ygg merge check again shortly")
         save_record(project_id, data)
     outcome = run_check(project_id, path, current[0], current[1])
     _finish(project, data, outcome)

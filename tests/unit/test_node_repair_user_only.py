@@ -2,7 +2,7 @@
 that dropped YGG_NODE and YGG_ACTIVATION but still runs in its managed worktree is refused by its working folder."""
 
 from test_a7 import cli
-from test_round2 import clear_caches, world  # noqa: F401  (shared fixture)
+from test_fixes_02 import clear_caches, world  # noqa: F401  (shared fixture)
 
 
 def _inside_agent_folder(world, monkeypatch):

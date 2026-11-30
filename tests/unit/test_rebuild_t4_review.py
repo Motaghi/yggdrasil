@@ -8,8 +8,8 @@ import subprocess
 import pytest
 
 from yggdrasil import util
-from test_round2 import clear_caches, world  # noqa: F401  (shared fixture)
-from test_round3 import receipt_file, uncleared
+from test_fixes_02 import clear_caches, world  # noqa: F401  (shared fixture)
+from test_fixes_03 import receipt_file, uncleared
 from test_rebuild_t3 import seed
 from test_rebuild_t4 import SPAWNED, given, owed_ids
 
@@ -94,7 +94,7 @@ def test_a_due_retry_is_held_only_by_the_current_load_and_the_blocker_order(worl
 
 def test_a_record_change_carries_its_obligation_in_the_same_write(world, monkeypatch):
     from yggdrasil import commands, journal, state, tracker
-    from test_round2 import package
+    from test_fixes_02 import package
     package("WP-1")
     commands.tracker_write("su1", "p1", "criteria", "Test", package="WP-1")
     from yggdrasil import reducer

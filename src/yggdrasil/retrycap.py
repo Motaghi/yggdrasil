@@ -13,7 +13,6 @@ PM message to the node follows the `retry_pm_reset` switch (AC-79).
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 import re
 
@@ -106,7 +105,7 @@ def record(event: dict) -> None:
                      "error": "Exit code " + str(exit_code) if exit_code is not None else "failed",
                      "pm_messages": _pm_messages(str(node), _pm_of(info))}
             data[key] = entry
-        util.atomic_write(_path(str(activation)), json.dumps(data, indent=2))
+        util.atomic_write(_path(str(activation)), util.json_text(data, indent=2), verbatim=True)
 
 
 def check(node: str, activation: str | None, command: str, cwd: str, info: dict) -> str | None:
@@ -131,7 +130,7 @@ def check(node: str, activation: str | None, command: str, cwd: str, info: dict)
         with util.locked():
             data = _load(activation)
             data.pop(key, None)
-            util.atomic_write(_path(activation), json.dumps(data, indent=2))
+            util.atomic_write(_path(activation), util.json_text(data, indent=2), verbatim=True)
         return None
     shown = str(entry.get("command") or "")
     if not entry.get("escalated") and pm and pm != node:
@@ -148,5 +147,5 @@ def check(node: str, activation: str | None, command: str, cwd: str, info: dict)
                 if key in data:
                     data[key]["escalated"] = True
                     data[key]["pm_messages"] = _pm_messages(node, pm)
-                    util.atomic_write(_path(activation), json.dumps(data, indent=2))
+                    util.atomic_write(_path(activation), util.json_text(data, indent=2), verbatim=True)
     return shown + " failed " + str(count) + " times; tell your PM"

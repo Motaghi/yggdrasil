@@ -61,7 +61,7 @@ All approaches run on the same machinery: the same levels, approvals and envelop
 
 ## Plain words and PRINCE2 terms
 
-Set `vocabulary: prince2` to see PRINCE2 terms instead of plain ones. This changes only the labels in the `ygg status` text and the main session's wording. Command names, JSON output and file formats stay the same.
+Set `vocabulary: prince2` to see PRINCE2 terms. This changes only the labels in the `ygg status` text and the main session's wording. Command names, JSON output and file formats stay the same.
 
 | Concept | Plain (default) | PRINCE2 |
 |---|---|---|

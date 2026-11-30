@@ -563,21 +563,21 @@ def _index_entries(worktree: str) -> dict:
     return found
 
 
-def _blob(data: bytes) -> str:
-    """Git's blob id of the bytes (the same id the index and trees hold)."""
-    return hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest()
+def _blob(data: bytes, fmt: str) -> str:
+    """Git's blob id of the bytes in the repository's object format (the same id the index and trees hold)."""
+    return util.blob_id(data, fmt)
 
 
-def _file_state(root: Path, path: str) -> tuple[str, str] | None:
+def _file_state(root: Path, path: str, fmt: str = "sha1") -> tuple[str, str] | None:
     """(mode, blob id) of a path, never following a symlink: a symlink (to a file or a folder) is its target text."""
     full = root / path
     if full.is_symlink():
-        return "120000", _blob(os.readlink(full).encode())
+        return "120000", _blob(os.readlink(full).encode(), fmt)
     if not full.is_file():
         return None
     mode = "100755" if os.access(full, os.X_OK) else "100644"
     try:
-        return mode, _blob(full.read_bytes())
+        return mode, _blob(full.read_bytes(), fmt)
     except OSError:
         return mode, "unreadable"
 
@@ -629,11 +629,12 @@ def _preview(project: str, record: dict) -> tuple[list[str], str, dict]:
     before = _tree_entries(root, record.get("head") or plan["head"]) if present else {}
     index = _index_entries(root) if present else {}
     files = set(_walk(worktree)) if present else set()
+    fmt = util.object_format(root) if present else None  # only read while the worktree is there
     digest = hashlib.sha256((str(plan["head"]) + json.dumps(record, sort_keys=True, default=str)).encode())
     for path in sorted(set(target) | set(index) | files):
         if path in OWN_FILES:
             continue
-        on_disk = _file_state(worktree, path) if present else None
+        on_disk = _file_state(worktree, path, fmt) if present else None
         if index.get(path) == target.get(path) and on_disk == target.get(path):
             continue
         dropped = before.get(path) is not None and index.get(path) == before.get(path) and on_disk == before.get(path)

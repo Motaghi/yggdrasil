@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 
 from yggdrasil import launcher
-from test_round2 import world  # noqa: F401  (shared fixture: a real state root)
+from test_fixes_02 import world  # noqa: F401  (shared fixture: a real state root)
 from test_v11_failed_start import _seed_reserved
 
 

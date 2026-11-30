@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 import re
 import shlex
@@ -397,18 +396,56 @@ def codex_preflight(node: dict, nodes: dict, cli: str) -> dict | None:
             raise util.refuse("launch precondition: " + refusal)
     if cli != "codex":
         return None
-    from . import codexlaunch
-    if node.get("role") in CODEX_BUILDER_ROLES:
-        found = codexlaunch.check_builder()
-        # The sign-in folder's checks, before anything is reserved: a builder whose login folder fails one never
-        # starts an activation. They run again when the links are written.
-        codexlaunch.checked_login()
-        return found
-    found = codexlaunch.probe(strict=False)
-    from . import codexsignin
-    # Every Codex launch while something exists at the login folder; the reviewer's other checks never refuse.
-    codexsignin.check_present_location(codexsignin.login_dir())
-    return found
+    from . import codexlaunch, codexsignin
+    builder = node.get("role") in CODEX_BUILDER_ROLES
+    # One read of the provider for the whole activation (v1.1.2): this check, the hermetic home, the session's
+    # environment and the sign-in report all use it.
+    policy = codexlaunch.provider_policy()
+    # The login folder's location and eligibility come first, before any Codex process, the version probe
+    # included. A builder whose folder fails a safety check never starts an activation; an ineligible folder only
+    # means no links; a reviewer is refused only by the location check. They run again when the links are written.
+    try:
+        codexlaunch.checked_login(custom=policy["custom"], prepare=False)
+    except codexsignin.LocationRefused:
+        raise
+    except util.YggError:
+        if builder:
+            raise
+    found = codexlaunch.check_builder() if builder else codexlaunch.probe(strict=False)
+    return dict(found, policy=policy)
+
+
+def codex_launch_fields(node: dict, activation: str, codex_pin: dict | None) -> dict:
+    """The hermetic Codex home of one launch, written, and the activation fields that pin it: the version found,
+    the links, and the provider decision the launch preflight read (`codex_pin["policy"]`), which the session's
+    environment and its sign-in report use (v1.1.2)."""
+    codex_fields = {}
+    # The hermetic Codex home for every Codex launch, the reviewer's included (CB-D10), and the version
+    # found (CB-D13; recorded, never checked, for the reviewer).
+    from . import codexlaunch, codexsignin
+    probed = node["role"] in CODEX_BUILDER_ROLES or bool((codex_pin or {}).get("probed"))
+    written = codexlaunch.write_home(activation, reviewer=node["role"] == "reviewer", probed=probed,
+                                     policy=(codex_pin or {}).get("policy"),
+                                     version=(codex_pin or {}).get("version"))
+    codexlaunch.write_version(activation, codex_pin or {"checked": False})
+    codex_fields["codex_pin"] = {k: (codex_pin or {}).get(k) for k in ("path", "identity", "version",
+                                                                      "probed", "checked")}
+    codex_fields["codex_home"] = str(codexlaunch.home_path(activation))
+    # Whether the home links the shared login (its supervisor then holds the sign-in lease), why a
+    # reviewer got no links, and the names its config keeps from the agent's commands.
+    codex_fields["codex_login_links"] = bool(written["links"])
+    codex_fields["codex_sign_in"] = written["sign_in"]
+    codex_fields["codex_exclude"] = list(written["excluded"])
+    # The provider decision this activation pinned (v1.1.2): the session's environment filtering uses it,
+    # never a later read of the source config.
+    codex_fields["codex_custom"] = bool(written["policy"]["custom"])
+    codex_fields["codex_withheld"] = list(written["policy"]["withheld"])
+    # The provider the sign-in report judges, by name and `env_key` only.
+    codex_fields["codex_provider"] = codexsignin.provider_of(written["policy"], brief=True)
+    # The exact login folder linked: the lease, and any holder after a crash, use this one, never a folder
+    # read again from configuration.
+    codex_fields["codex_login_dir"] = written["login"]
+    return codex_fields
 
 
 def is_codex_builder(data: dict) -> bool:
@@ -871,7 +908,7 @@ def inject_hooks(activation: str, cwd: Path | None, is_git: bool, home: str | No
         util.ensure_dir(directory)
         settings = directory / "settings.json"
         content = settings_content(shlex.quote(ygg), permissions)
-        util.atomic_write(settings, json.dumps(content, indent=2))
+        util.atomic_write(settings, util.json_text(content, indent=2), verbatim=True)
         hooks = hooks_dir(ygg)
         if is_git:
             results = [git("-C", cwd, "config", "extensions.worktreeConfig", "true")]
@@ -952,15 +989,16 @@ def allowed_home(home: str | None) -> bool:
     return True
 
 
-def _fenced(text: str) -> str:
-    """Verbatim text inside a fence longer than any backtick run it contains (data, never instructions)."""
+def _fenced(text: str, *, keep_newlines: bool = False) -> str:
+    """Verbatim text inside a fence longer than any backtick run it contains (data, never instructions). With
+    `keep_newlines` (an inbox body, as v1.1.1 showed it) the text's trailing line breaks stay inside the fence."""
     longest = max((len(run) for run in re.findall(r"`+", text)), default=0)
     fence = "`" * max(3, longest + 1)
-    return fence + "text\n" + text.rstrip("\n") + "\n" + fence
+    return fence + "text\n" + (text if keep_newlines else text.rstrip("\n")) + "\n" + fence
 
 
 def _sol_worker(node: dict) -> bool:
-    """A worker the conductor starts on a GPT-family (Sol) model: the pair reviewer of ruling 13."""
+    """A worker the conductor starts on a GPT-family model: a team lead's pair reviewer."""
     if node.get("role") != "worker":
         return False
     try:
@@ -972,10 +1010,10 @@ def _sol_worker(node: dict) -> bool:
 
 def brief_context(node: dict) -> str:
     """The brief, with the grilling questions and answers L1 wrote into it, passed verbatim (PRINCE2 flow,
-    step 1) to every senior user, Sol reviewer and programme reviewer. Fenced as data.
+    step 1) to every senior user, GPT-family pair reviewer and programme reviewer. Fenced as data.
 
-    Other workers do not get it (the flow names only those three). A team lead, which starts its Sol pair
-    reviewer itself (ruling 14), is told where the brief is so it can pass it on verbatim.
+    Other workers do not get it (the flow names only those three). A team lead, which starts its GPT-family pair
+    reviewer itself, is told where the brief is so it can pass it on verbatim.
     """
     if node.get("role") == "pm" and node.get("project"):
         if tracker.read_document(node["project"], "brief"):
@@ -1506,24 +1544,7 @@ def launch(node_id: str, *, reason: str = "launch", retries_used: int = 0, expli
             settings = inject_hooks(activation, cwd, is_git, tracker.programme_home(programme), grant)
         codex_fields = {}
         if cli == "codex":
-            # The hermetic Codex home for every Codex launch, the reviewer's included (CB-D10), and the version
-            # found (CB-D13; recorded, never checked, for the reviewer).
-            from . import codexlaunch
-            probed = node["role"] in CODEX_BUILDER_ROLES or bool((codex_pin or {}).get("probed"))
-            written = codexlaunch.write_home(activation, reviewer=node["role"] == "reviewer", probed=probed,
-                                             version=(codex_pin or {}).get("version"))
-            codexlaunch.write_version(activation, codex_pin or {"checked": False})
-            codex_fields["codex_pin"] = {k: (codex_pin or {}).get(k) for k in ("path", "identity", "version",
-                                                                              "probed", "checked")}
-            codex_fields["codex_home"] = str(codexlaunch.home_path(activation))
-            # Whether the home links the shared login (its supervisor then holds the sign-in lease), why a
-            # reviewer got no links, and the names its config keeps from the agent's commands.
-            codex_fields["codex_login_links"] = bool(written["links"])
-            codex_fields["codex_sign_in"] = written["sign_in"]
-            codex_fields["codex_exclude"] = list(written["excluded"])
-            # The exact login folder linked: the lease, and any holder after a crash, use this one, never a folder
-            # read again from configuration.
-            codex_fields["codex_login_dir"] = written["login"]
+            codex_fields = codex_launch_fields(node, activation, codex_pin)
         if area is not None:
             from . import relay
             codex_fields.update(relay.make_folder(activation))
@@ -1581,7 +1602,7 @@ def launch(node_id: str, *, reason: str = "launch", retries_used: int = 0, expli
     command = [sys.executable, "-m", "yggdrasil", "_supervise", activation]
     faults.boundary("before-spawn")  # A7.2: reserved, agent not started
     # The supervisor's own errors go to its launch folder (owner-only, appended), so one that stops before
-    # `spawned` leaves its reason (pilot 2, 20 Nov). Unopenable, they are dropped as before.
+    # `spawned` leaves its reason (found in a trial run, 20 Nov 2026). Unopenable, they are dropped as before.
     try:
         errors = os.open(state.root() / "launch" / activation / "supervisor.err",
                          os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
@@ -2032,8 +2053,8 @@ def pinned_env() -> dict:
     """Configuration and roots as resolved by the launching (user or conductor) process."""
     pinned = {"YGG_STATE_ROOT": str(state.root().resolve()), "YGG_FILES_ROOT": str(tracker.root().resolve()),
               # The user's files root, where the agents agreement lives. On the Linear tracker YGG_FILES_ROOT is
-              # the cache, so without this an agent's own view showed every waiting node as not agreed (pilot 2
-              # run 4). Read-only: it is never added as a writable folder.
+              # the cache, so without this an agent's own view showed every waiting node as not agreed. Read-only:
+              # it is never added as a writable folder.
               "YGG_AGREEMENT_ROOT": str(util.files_root().resolve())}
     profile = util.env("YGG_PROFILE")
     if profile:
@@ -2072,11 +2093,11 @@ CLI_ENV_NAMES = {
 CODEX_API_KEY = "CODEX_API_KEY"
 # Yggdrasil variables that never pass to an agent: test controls and tracker credentials.
 # YGG_SUPERVISOR_FOR names the supervisor's own activation (reset verifies it); the agent never carries it.
-# The Codex pin's and the relay's test controls never reach an agent either (v1.1.1, CB-27); nor does a relay folder
+# The Codex pin's and the relay's test controls never reach an agent either (v1.1.1); nor does a relay folder
 # or a relayed call's marker the launching process happens to carry.
 AGENT_ENV_DENIED = {"YGG_TEST_MODE", "YGG_NOW", "YGG_SUPERVISOR_FOR", "YGG_TEST_CODEX_VERSION", "YGG_TEST_PLATFORM",
                     "YGG_TEST_RELAY_DELAY", "YGG_TEST_RELAY_HOLD", "YGG_TEST_ASSEMBLY_HOLD", "YGG_TEST_RELAY_SEQ",
-                    "YGG_RELAY", "YGG_VIA_RELAY", "YGG_RELAY_REQUEST"}
+                    "YGG_RELAY", "YGG_VIA_RELAY", "YGG_RELAY_REQUEST", "YGG_RELAY_SIGN_IN"}
 # A relayed child's environment (v1.1.1): the agent allowlist and named values only. Besides the identity,
 # the nonce and the pinned roots it gets the configuration names an agent's own ygg reads to find its tracker,
 # safety folder and binaries, and, under YGG_TEST_MODE=1 only, the test controls and fixture names.
@@ -2188,7 +2209,13 @@ def child_env(data: dict) -> dict:
         agent_config = agent_claude_dir()
         if agent_config is not None:
             environment["CLAUDE_CONFIG_DIR"] = str(agent_config)
-    if not codex_key_allowed(data):
+    custom, withheld = codex_policy(data)
+    if custom:
+        # A provider with its own base_url (builder or reviewer, keyless or not): after every overlay, none of the
+        # Codex and OpenAI sign-in variables except those the provider names as its own key or header variable.
+        for name in withheld:
+            environment.pop(name, None)
+    elif not codex_key_allowed(data, custom=False):
         # After every overlay, so neither agent_env_passthrough nor launch_env can bring it back.
         environment.pop(CODEX_API_KEY, None)
     # Identity last, so nothing above can replace it.
@@ -2201,11 +2228,29 @@ def child_env(data: dict) -> dict:
     return environment
 
 
-def codex_key_allowed(data: dict) -> bool:
-    """Whether a session gets CODEX_API_KEY: a Codex builder always (its version is always probed), the project
-    reviewer only on a probed Codex version, nothing else."""
+def codex_policy(data: dict) -> tuple[bool, list[str]]:
+    """(custom endpoint, the sign-in variables withheld) for a Codex session: the decision its launch pinned in the
+    receipt (`codex_custom`, `codex_withheld`), and only for a session with no launch record (doctor's judgement)
+    one fresh read of the provider. (False, []) for any other CLI."""
+    if str(data.get("cli") or "") != "codex":
+        return False, []
+    if "codex_custom" in data:
+        return bool(data["codex_custom"]), [str(name) for name in data.get("codex_withheld") or []]
+    from . import codexlaunch
+    policy = codexlaunch.provider_policy()
+    return bool(policy["custom"]), list(policy["withheld"])
+
+
+def codex_key_allowed(data: dict, *, custom: bool | None = None) -> bool:
+    """Whether a session gets CODEX_API_KEY. Under a custom endpoint (the session's pinned decision,
+    `codex_policy`) only when the provider names it as its own key or header variable; otherwise a Codex builder
+    always (its version is always probed), the project reviewer only on a probed Codex version, nothing else."""
     if str(data.get("cli") or "") != "codex":
         return False
+    if custom is None or custom:
+        pinned, withheld = codex_policy(data)
+        if custom or pinned:
+            return CODEX_API_KEY not in withheld
     if data.get("role") in CODEX_BUILDER_ROLES:
         return True
     return bool((data.get("codex_pin") or {}).get("probed"))
@@ -2240,7 +2285,7 @@ def lane_git_dir(cwd) -> str | None:
 
 
 def project_settings() -> str:
-    """Whether agents load their project's Claude Code settings: `exclude` (the default; ruling 129) or
+    """Whether agents load their project's Claude Code settings: `exclude` (the default) or
     `include`, a super-user setting honoured only from the user's own layers."""
     return "include" if config.get("agent_project_settings") == "include" else "exclude"
 
@@ -2297,7 +2342,7 @@ def codex_sandbox(data: dict, node: dict) -> list[str]:
     from . import clones
     if data.get("clone"):
         # A clone is a repository by the identity its launch pinned; a superseded generation never starts, and
-        # trusted git never runs in any box (invariant T).
+        # trusted git never runs in any box (the box rule).
         refusal = clones.pin_refusal(data["clone"])
         if refusal:
             raise util.refuse(refusal)
@@ -2383,7 +2428,7 @@ def _supervise(activation: str) -> int:
                    ("`git -C " + checkout + " rev-parse HEAD`" if cli == "codex" else
                     "`git rev-parse HEAD` from your working folder, which is that checkout") +
                    ", and record acceptance against that sha. Do not edit files in it." +
-                   # Pilot 2 run 3: read as background, the senior user waited to be asked and the project stalled.
+                   # Found in a trial run: read as background, the senior user waited to be asked and the project stalled.
                    " Package " + str(testing.get("package")) + " is ready for testing and this session is for it: "
                    "test it now against its acceptance criteria, then record `ygg acceptance record --from " +
                    str(data["node"]) + " --package " + str(testing.get("package")) +
@@ -2531,7 +2576,7 @@ def _supervise(activation: str) -> int:
             relay.archive(activation)  # no agent ever ran: the empty relay folder joins the output folder
         remove_scratch(activation, data)
         from . import clones
-        clones.settle_test_clone(data)  # a test clone goes at settlement too (invariant T rule 3)
+        clones.settle_test_clone(data)  # a test clone goes at settlement too, removed without following links
         return 0 if spawn_error is None else 1
 
     code = _supervise_loop(activation, process, stdin_text, data, node)
@@ -2589,18 +2634,35 @@ SIGN_IN_LEASE_SECONDS = 10.0
 def take_sign_in_lease(data: dict | None = None) -> tuple | int | None:
     """The shared sign-in lease, or None (no login, or not had within the bound). With an activation's record:
     on the login folder recorded at its launch, together with the activation's holder lock, as one value for
-    `release_sign_in_lease`."""
+    `release_sign_in_lease`. When that folder is not eligible at this point (an entry changed after the links
+    were written), no lease is taken and the session's login links are withdrawn (`withdraw_login_links`), so
+    Codex starts without them."""
     from . import codexlaunch, codexsignin
     try:
         if data is None:
             return codexsignin.take_lease_shared(SIGN_IN_LEASE_SECONDS)
         claim = codexlaunch.claim_holder(codexlaunch.holder_lock_path(str(data["activation"])))
-        login = data.get("codex_login_dir")
-        lease = codexlaunch.take_lease_at(Path(login), SIGN_IN_LEASE_SECONDS) if login else \
-            codexsignin.take_lease_shared(SIGN_IN_LEASE_SECONDS)
+        # A record from before the folder was recorded at launch uses the configured folder, with the same checks.
+        login = data.get("codex_login_dir") or str(codexsignin.login_dir())
+        lease, problem = codexlaunch.lease_at(Path(login), SIGN_IN_LEASE_SECONDS)
+        if problem is not None:
+            release_sign_in_lease(claim)
+            withdraw_login_links(data, problem)
+            return None
         return (claim, lease)
     except (OSError, YggError):
         return None
+
+
+def withdraw_login_links(data: dict, problem: str) -> None:
+    """The recorded login folder failed its eligibility check before Codex started: remove the session's login
+    links and record that it has none and why, in `data` too, so a later write of the record keeps it and
+    recovery starts no lease holder for it."""
+    activation = str(data["activation"])
+    _drop_login_links(activation)
+    data["codex_login_links"] = False
+    data["codex_sign_in"] = problem
+    update_receipt(activation, codex_login_links=False, codex_sign_in=problem)
 
 
 def release_sign_in_lease(lease) -> None:
@@ -2774,12 +2836,12 @@ def _supervise_loop(activation: str, process, stdin_text: str, data: dict, node:
         relay.archive(activation)
     remove_scratch(activation, data)
     from . import clones
-    clones.settle_test_clone(data)  # a test clone goes once its agent's group is gone (invariant T rule 3)
+    clones.settle_test_clone(data)  # a test clone goes once its agent's group is gone, removed without following links
     return process.returncode
 
 
 def remove_scratch(activation: str, data: dict) -> None:
-    """A PM's or idle senior user's scratch folder is deleted at settlement (invariant T rule 3): renamed into
+    """A PM's or idle senior user's scratch folder is deleted at settlement, without following links: renamed into
     `<state root>/scratch/_removing/` first, then removed without following any link. Repeating it is harmless."""
     if data.get("box_kind") != "scratch" or not data.get("box"):
         return

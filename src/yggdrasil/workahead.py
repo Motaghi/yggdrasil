@@ -1,4 +1,4 @@
-"""Work ahead into later stages (Amendment A4, rulings 68 to 70; contracts A4.1).
+"""Work ahead into later stages (Amendment A4; contracts A4.1).
 
 Every decision here is derived from tracker records alone (the approved PID snapshot, work-ahead-setting
 records on the PID document, work-ahead and work-ahead-review records on the package, envelopes and package

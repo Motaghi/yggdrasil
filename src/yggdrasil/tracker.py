@@ -103,31 +103,44 @@ def inside_root(path: Path) -> Path:
     return path
 
 
-def write_text(path: Path, text: str) -> None:
+def write_text(path: Path, text: str, *, verbatim: bool = False) -> None:
     inside_root(path)
     if selected() == "linear":
         # Linear first, then the local cache, then the cache's synced revision: a Linear failure (exit 8)
         # leaves nothing written locally, and a crash before the revision is recorded leaves the next
-        # refresh to adopt what Linear holds.
+        # refresh to adopt what Linear holds. The text is redacted once, before the push, and the cache stores
+        # exactly the text Linear accepted (redaction is not idempotent for every input, so it never runs again).
         import os
         from .linear import adapter
+        if not verbatim:
+            text = util.redact(text)
         after = adapter.push(Path(os.path.abspath(path)).relative_to(Path(os.path.abspath(root()))).as_posix(),
                              text)
         try:
-            util.atomic_write(path, text)
+            _store(path, text, True)
         except OSError as error:
             raise YggError(util.EXIT_TRACKER, "tracker write failed: " + str(error))
         adapter.synced(after)
         return
     try:
-        util.atomic_write(path, text)
+        _store(path, text, verbatim)
     except OSError as error:
         raise YggError(util.EXIT_TRACKER, "tracker write failed: " + str(error))
 
 
-def write_json(path: Path, data) -> None:
+def _store(path: Path, text: str, verbatim: bool) -> None:
+    if verbatim:
+        util.atomic_write(path, text, verbatim=True)
+    else:
+        util.atomic_write(path, text)
+
+
+def write_json(path: Path, data, *, verbatim: bool = False) -> None:
     import json
-    write_text(path, json.dumps(data, indent=2) + "\n")
+    # Either the caller's exact data or each string redacted on its own (`json_text`): in both cases the
+    # serialized text is written and pushed as it is, since a plain-text pass over JSON could break its escapes.
+    text = json.dumps(data, indent=2) if verbatim else util.json_text(data, indent=2)
+    write_text(path, text + "\n", verbatim=True)
 
 
 # ---------------------------------------------------------------- counters
@@ -415,19 +428,23 @@ class Issue:
         return self.header.get(key, default)
 
     def render(self) -> str:
-        text = "---\n" + util.dump_yaml(self.header) + "---\n"
+        """The issue as markdown, already redacted: each string of the header, the records and the comments on its
+        own before the YAML dump (as `util.json_text` does for JSON), since a YAML-quoted value can hide a secret
+        from a plain-text reading, and the free-text body as text."""
+        text = "---\n" + util.dump_yaml(util.redact_data(self.header)) + "---\n"
         if self.body.strip():
-            text += "\n" + util.escape_sections(self.body.strip("\n")) + "\n"
+            text += "\n" + util.redact(util.escape_sections(self.body.strip("\n"))) + "\n"
         text += "\n## Records\n\n"
         for record in self.records:
-            text += "```yaml\n" + util.dump_yaml(record) + "```\n\n"
+            text += "```yaml\n" + util.dump_yaml(util.redact_data(record)) + "```\n\n"
         text += "## Comments\n\n"
         for comment in self.comments:
-            text += "```yaml\n" + util.dump_yaml(comment) + "```\n\n"
+            text += "```yaml\n" + util.dump_yaml(util.redact_data(comment)) + "```\n\n"
         return text
 
     def save(self) -> None:
-        write_text(self.path, self.render())
+        # `render` redacted every value; a second plain-text pass over the YAML could read across its quoting.
+        write_text(self.path, self.render(), verbatim=True)
 
     def labels(self) -> list:
         value = self.header.get("labels") or []

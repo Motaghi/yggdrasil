@@ -576,8 +576,10 @@ def reads_with_git(command: str) -> bool:
     return any(parts and parts[0] == "git" and _is_read(parts) for parts in segments(command))
 
 
-# A revision (AC-21): a 7 to 40 character commit id, HEAD, HEAD~N, main or a branch under ygg/.
-REVISION = re.compile(r"^(?:[0-9a-f]{7,40}|HEAD(?:~[0-9]*)?|main|ygg/[A-Za-z0-9_][A-Za-z0-9._/-]*)$")
+# A revision (AC-21): a commit id of 7 hex characters up to the repository's full id length (40 for SHA-1, 64 for
+# SHA-256), HEAD, HEAD~N, main or a branch under ygg/.
+REVISION = re.compile(r"^(?:[0-9a-f]{7,64}|HEAD(?:~[0-9]*)?|main|ygg/[A-Za-z0-9_][A-Za-z0-9._/-]*)$")
+LONG_ID = re.compile(r"^[0-9a-f]{41,64}$")
 STATUS_FLAGS = {"--short", "-s", "--porcelain", "--branch", "-b"}
 DIFF_FLAGS = {"--cached", "--staged", "--stat", "--name-only", "--name-status"}
 SHOW_FLAGS = {"--stat", "--name-only"}
@@ -586,7 +588,16 @@ SHOW_FLAGS = {"--stat", "--name-only"}
 def _rev(word: str, cwd: str) -> bool:
     # A revision is one plain word that names no file: git would read an existing name as a path.
     return bool(REVISION.match(word)) and ".." not in word.split("/") and \
-        not os.path.lexists(os.path.join(cwd, word))
+        not os.path.lexists(os.path.join(cwd, word)) and (not LONG_ID.match(word) or _sha256(cwd))
+
+
+def _sha256(cwd: str) -> bool:
+    """Whether the repository at `cwd` is verifiably SHA-256, so ids longer than 40 characters are its ids. A format
+    that can't be read counts as SHA-1, which keeps the narrower width."""
+    try:
+        return util.object_format(cwd) == "sha256"
+    except util.YggError:
+        return False
 
 
 def _range(word: str, cwd: str) -> bool:
@@ -1203,10 +1214,10 @@ def record_inflight(node: str, activation: str | None, payload: dict, command: s
     if not activation or not tool_use_id or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", tool_use_id):
         return
     try:
-        util.atomic_write(inflight_dir(activation) / (tool_use_id + ".json"), json.dumps({
+        util.atomic_write(inflight_dir(activation) / (tool_use_id + ".json"), util.json_text({
             "node": node, "activation": activation, "tool_use_id": tool_use_id,
             "tool_name": str(payload.get("tool_name") or ""), "command": util.redact(command)[:500],
-            "started_at": util.iso()}))
+            "started_at": util.iso()}), verbatim=True)
     except OSError:
         pass
 

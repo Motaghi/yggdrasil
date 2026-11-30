@@ -11,7 +11,7 @@ work-package records are written as version 2.
   `ygg wp reopen` (lane 2).
 - `cancelled`: final; counts as closed for stage readiness and the merge-check trigger; not on the dashboard.
 
-WIP rule (ruling 134): `in-review` counts against the WIP limit (unfinished work); `stopped` and `cancelled`
+WIP rule: `in-review` counts against the WIP limit (unfinished work); `stopped` and `cancelled`
 don't (no one owes work on them).
 
 Project state `ready-to-merge` (D4, amendment 22): a git-repo or shared-tree project (one repo) enters it only

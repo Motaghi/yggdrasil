@@ -1,7 +1,7 @@
 """The tender: Yggdrasil's own small program that does its work inside a lane box (`ygg _tend <mode> <spec>`).
 
 It runs inside the Codex sandbox with the agent's own write rights (the runner in `clones` starts it from the box
-it verified by descriptor), so it may read and change the box; Yggdrasil's trusted code never does (invariant T).
+it verified by descriptor), so it may read and change the box; Yggdrasil's trusted code never does (the box rule).
 Everything it prints is read by the runner from its pipes, with byte and time limits.
 
 Output: the walk's result is the first line, flushed before any git runs; the result of the mode is the last

@@ -4,8 +4,8 @@ from exit facts, and cap deferral shows as queued. Nothing about a hold is store
 import shutil
 
 from yggdrasil import util
-from test_round2 import clear_caches, world  # noqa: F401  (shared fixture)
-from test_round3 import uncleared
+from test_fixes_02 import clear_caches, world  # noqa: F401  (shared fixture)
+from test_fixes_03 import uncleared
 from test_rebuild_t4 import SPAWNED, given, owed_ids
 
 

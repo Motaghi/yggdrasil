@@ -103,7 +103,7 @@ def effective_delivery(project_id: str) -> tuple[str, str, str | None]:
     """(approach, source, cadence) through the layered configuration (A3): programme config, PID and the
     file layers for `delivery_approach` and `cadence`, then the profile and core defaults.
 
-    `source` names the layer that supplied the applicable delivery settings (ruling 75, A1.8, AC-90): the
+    `source` names the layer that supplied the applicable delivery settings (A1.8, AC-90): the
     approach, and the cadence only while the approach is agile (it applies to nothing else). `programme`
     when the programme layer supplies either, else `pid` when the PID does, else `profile` when the profile
     does (key or default), else `core`.

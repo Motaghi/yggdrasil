@@ -10,6 +10,7 @@ from .util import YggError
 # Message kinds that never wake a PM at once (batched checkpoints).
 BATCHED_TO_PM = {"checkpoint"}
 DISPATCH = "dispatch:"  # the reason prefix of a lane dispatch stamp on an authorised package
+KIND = re.compile(r"[A-Za-z0-9._-]{1,40}")  # a message kind shows in `[...]` in the next agent's prompt
 
 
 def _log(entry: dict) -> None:
@@ -36,6 +37,7 @@ def topology_reason(sender: dict, recipient: dict) -> str | None:
 def send(sender_id: str, recipient_id: str, kind: str, body: str, *, relay_of: str | None = None,
          internal: bool = False, origin: str | None = None, dispatch: str | None = None,
          urgent: bool = False) -> str:
+    check_kind(kind)
     nodes = state.all_nodes()
     body = util.redact(body)
     if urgent and not internal:
@@ -107,6 +109,22 @@ def send(sender_id: str, recipient_id: str, kind: str, body: str, *, relay_of: s
     # The inbox fact is the obligation itself: an unacknowledged message is owed work until a spawned
     # activation is given it (a report to a PM only once its batch is due). No separate wake is recorded.
     return msg_id
+
+
+WITHHELD_KIND = "kind withheld"
+
+
+def shown_kind(kind) -> str:
+    """A stored kind as the inbox header shows it: unchanged when it is in the safe set, else a fixed label (a
+    message stored by an older version keeps its id, sender, body and state, and can be acknowledged)."""
+    return kind if isinstance(kind, str) and KIND.fullmatch(kind) else WITHHELD_KIND
+
+
+def check_kind(kind: str) -> None:
+    """Refuse a kind outside the safe set before anything is written, on every path (user, agent, relay)."""
+    if not isinstance(kind, str) or not KIND.fullmatch(kind):
+        raise util.refuse("message kind must be 1 to 40 characters from A-Za-z0-9 and '.', '_' or '-' "
+                          "(ASCII letters, digits, dot, underscore, hyphen)")
 
 
 def _programme_of(node_id: str):
@@ -232,15 +250,16 @@ def inbox(node_id: str, ack: str | None = None) -> str:
         return "acknowledged " + ack + "\n"
     lines = []
     from . import workahead
-    # Unread messages, and (v1.1.1, CB-04 and CB-17) the ones a Codex agent read through the relay, marked so.
+    # Unread messages, and (v1.1.1) the ones a Codex agent read through the relay, marked so.
     listed = [item for item in state.inbox(node_id) if not item.get("acked_at") or item.get("read_via_relay")]
     listed.sort(key=lambda item: 0 if item.get("urgent") else 1)  # urgent first (AC-52), stable otherwise
     for item in listed:
         if workahead.hidden(node_id, item):
             continue  # refers to a blocked later-stage package: not shown until it may start
-        kind = item["kind"] + (", urgent" if item.get("urgent") else "") + (", read" if item.get("acked_at") else "")
-        lines.append(item["msg_id"] + " from " + item["from"] + " [" + kind + "]\n"
-                     + "```text\n" + item["body"] + "\n```")
+        kind = shown_kind(item.get("kind")) + (", urgent" if item.get("urgent") else "") + (", read" if item.get("acked_at") else "")
+        from .launcher import _fenced
+        lines.append(item["msg_id"] + " from " + item["from"] + " [" + kind + "]\n" +
+                     _fenced(item["body"], keep_newlines=True))
     return ("\n".join(lines) + "\n") if lines else ""
 
 

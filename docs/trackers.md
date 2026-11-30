@@ -50,7 +50,7 @@ The Linear tracker keeps the records in one Linear team. Yggdrasil still works f
 3. **Choose the team.** Set `linear_team_key` to the team's key, the short prefix of its issue ids. The default is `YGG`.
 4. **Select the tracker.** Set `tracker: linear` in your config, answer `linear` to the records question in `ygg init`, or use the `team` preset.
 
-On first use Yggdrasil requests an access token with the client ID and secret, and saves it in the same store before using it (the Keychain account `access_token`, or the `access_token` and `expires_at` fields of the file). It requests a new one 3 days before the token expires, or when Linear refuses it. There is no refresh token. If it can't get a token, commands exit with code 8. One `ygg-tracker-auth` alert is raised for each run of failures, not for every command. The token is never put in an environment variable, so agent sessions don't see it. Agents can still read the Keychain item or the file as your OS user; see [Security](security.md#known-gaps).
+On first use Yggdrasil requests an access token with the client ID and secret, and saves it in the same store before using it (the Keychain account `access_token`, or the `access_token` and `expires_at` fields of the file). It requests a new one 3 days before the token expires, or when Linear refuses it. There is no refresh token. If it can't get a token, commands exit with code 8. One `ygg-tracker-auth` alert is raised for each run of failures, however many commands fail in it. The token is never put in an environment variable, so agent sessions don't see it. Agents can still read the Keychain item or the file as your OS user; see [Security](security.md#known-gaps).
 
 Other Linear settings: `linear_authority_actor_ids` (see below), `linear_deadline_seconds` (default 30: how long one Linear request may take, and the longest rate-limit wait Yggdrasil accepts before a call fails) and `linear_api_url` (default `https://api.linear.app`; it must be an `https` address on a `linear.app` host).
 
@@ -68,7 +68,7 @@ Use one Linear team for each Yggdrasil installation. An installation here is one
 - A project update, with its health, for each progress report.
 - A control project, `_ygg-control`, holding the id counters, the root journal and a registry of everything the app created.
 
-Each record is stored inside a code block, under a note that says to edit it through `ygg`, not by hand.
+Each record is stored inside a code block, under a note that says to edit it only through `ygg`.
 
 ### Edits made in Linear
 

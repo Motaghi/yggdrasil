@@ -17,6 +17,7 @@ then the Yggdrasil login). `ygg doctor` shows it, and a Codex launch whose route
 from __future__ import annotations
 
 import fcntl
+import json
 import os
 import stat
 import subprocess
@@ -32,6 +33,7 @@ LOGIN_FILE = "auth.json"
 LOCK_FILE = "auth.lock"
 LEASE_FILE = ".ygg-sign-in.lock"
 CONFIG_FILE = "config.toml"
+REFRESH_LOCK_FILE = "auth.json.lock"  # Codex's own lock while it refreshes the login
 # The whole of `L/config.toml`: Codex keeps the login in `L/auth.json`, never in the keychain.
 CONFIG_TEXT = 'cli_auth_credentials_store = "file"\n'
 # Folders a login folder may never lie in, besides the roots read at use. Tests may replace this tuple.
@@ -45,11 +47,16 @@ NOT_PROBED_WARNING = "ygg: this Codex version is not probed for the shared sign-
 SESSIONS_RUNNING = "refused: Codex sessions are running; stop them or let them end, then log out"
 NO_LOGIN = "no Yggdrasil Codex login"
 NEXT_LOGIN = "run ygg codex login, set CODEX_API_KEY, or use a model provider with its own key"
+NOT_SET_UP = (" is not an eligible Yggdrasil Codex login folder (it holds entries Yggdrasil does not put there); "
+              "choose a new folder and run ygg codex login")
 # Variables the `ygg codex` verbs never pass to Codex: the login it manages must be the one it uses.
 WITHHELD = ("CODEX_API_KEY", "CODEX_ACCESS_TOKEN")
 
 PROVIDER_KEY, PROVIDER, API_KEY, LOGIN, NONE = "provider key", "provider", "api key", "yggdrasil login", "none"
 RECORD = "codex-sign-in.json"
+# A relayed `ygg doctor` (v1.1.2): the relay judges the route in the supervisor, whose environment is the
+# conductor's, and hands the child only `{"route", "detail"}` in this variable (never a key).
+RELAY_SIGN_IN = "YGG_RELAY_SIGN_IN"
 ALERT_KIND = "ygg-codex-sign-in"
 
 
@@ -270,33 +277,39 @@ def ensure_file(dirfd: int, name: str, path: Path, prefix: str) -> None:
 def take_lease_shared(timeout: float = LEASE_WAIT) -> int | None:
     """A shared `flock` on `L/.ygg-sign-in.lock` through a descriptor no child inherits, waiting at most `timeout`
     seconds. None on a time-out, and when `L` holds no login or cannot be used (the session then starts anyway).
-    Closing the descriptor releases the lease."""
+    Closing the descriptor releases the lease. The folder's eligibility is checked again once the lease is held,
+    through the same descriptor, so an entry that changed type meanwhile gives no lease."""
     path = login_dir()
     try:
         folder = open_dir(path, "")
     except util.YggError:
         return None
     try:
-        if not login_file_ok(folder):
-            return None
-        descriptor = _open_file(folder, LEASE_FILE, path, "")
-    except util.YggError:
-        return None
-    finally:
-        os.close(folder)
-    deadline = time.monotonic() + max(0.0, float(timeout))
-    while True:
         try:
-            fcntl.flock(descriptor, fcntl.LOCK_SH | fcntl.LOCK_NB)
-            return descriptor
-        except BlockingIOError:
-            if time.monotonic() >= deadline:
+            if not set_up_here(folder) or not login_file_ok(folder):
+                return None
+            descriptor = _open_file(folder, LEASE_FILE, path, "")
+        except util.YggError:
+            return None
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while True:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    os.close(descriptor)
+                    return None
+                time.sleep(0.05)
+            except OSError:
                 os.close(descriptor)
                 return None
-            time.sleep(0.05)
-        except OSError:
+        if not set_up_here(folder):
             os.close(descriptor)
             return None
+        return descriptor
+    finally:
+        os.close(folder)
 
 
 def take_lease_exclusive_nb() -> int | None:
@@ -358,10 +371,10 @@ def _unsafe_entry(folder: int, path: Path, name: str) -> str | None:
 
 
 def login_state() -> tuple[bool, str]:
-    """(usable, detail) of the Yggdrasil login: usable when `L` passes the location and folder checks,
-    `L/auth.json` is a regular file of the user's, and an existing `L/auth.lock` is one too (a launch would refuse
-    or skip the links otherwise). Otherwise the detail is the next step. An unsafe sign-in lease file leaves the
-    login usable and is named in the detail. Reads only."""
+    """(usable, detail) of the Yggdrasil login: usable when `L` passes the location and folder checks, is eligible
+    (`eligibility_problem`: known entries only and every lock entry a regular file of the user's) and
+    `L/auth.json` is a regular file of the user's (a launch would refuse or skip the links otherwise). Otherwise
+    the detail is the next step. Reads only."""
     path = login_dir()
     try:
         check_location(path)
@@ -374,18 +387,14 @@ def login_state() -> tuple[bool, str]:
     except util.YggError as error:
         return False, _message(error)
     try:
+        problem = eligibility_problem(folder, path)
+        if problem is not None:
+            return False, problem
         try:
             present = check_login_file(folder, path, "")
         except util.YggError as error:
             return False, _message(error)
         if present:
-            lock = _unsafe_entry(folder, path, LOCK_FILE)
-            if lock is not None:
-                return False, lock
-            lease = _unsafe_entry(folder, path, LEASE_FILE)
-            if lease is not None:
-                return True, str(path) + "; " + lease + ", so sessions run without the sign-in lease and a " \
-                    "logout is refused; remove it"
             return True, str(path)
         try:
             os.stat(CONFIG_FILE, dir_fd=folder, follow_symlinks=False)
@@ -477,15 +486,34 @@ def next_step(route_name: str, detail: str) -> str:
 
 def session_provider() -> dict | None:
     """The model provider a hermetic Codex home names: None for Codex's default OpenAI provider, else that
-    provider's allowed table with its `name` (the provider's id when the table has none)."""
+    provider's allowed table with its `name` (the provider's id when the table has none). One fresh read, for
+    doctor; a launched session's report uses the provider its activation pinned (`launch_provider`)."""
     from . import codexlaunch
     reader = getattr(codexlaunch, "user_provider", None) or codexlaunch._user_provider
     name, table = reader()
+    return provider_of({"provider": name, "table": table})
+
+
+def provider_of(policy: dict, *, brief: bool = False) -> dict | None:
+    """`session_provider`'s answer from a provider policy already read (`codexlaunch.provider_policy`); `brief`
+    keeps only the `name` and `env_key` the route needs, for the activation record."""
+    name, table = policy.get("provider"), policy.get("table")
     if not name or name == "openai":
         return None
     provider = dict(table or {})
     provider["name"] = str(provider.get("name") or name)
+    if brief:
+        provider = {key: provider[key] for key in ("name", "env_key") if key in provider}
     return provider
+
+
+def launch_provider(data: dict) -> dict | None:
+    """The provider of the Codex session `data` describes: the one its activation pinned (`codex_provider`), and
+    only for a record that has none (an older launch) a fresh read."""
+    if "codex_provider" in data:
+        pinned = data["codex_provider"]
+        return dict(pinned) if isinstance(pinned, dict) else None
+    return session_provider()
 
 
 def session_env(data: dict | None = None) -> dict:
@@ -510,6 +538,29 @@ def session_env(data: dict | None = None) -> dict:
 
 
 # ---------------------------------------------------------------- doctor, the alert and status
+
+def relay_report() -> str:
+    """The JSON the relay passes to a relayed `ygg doctor`: the conductor's own route, judged here."""
+    try:
+        report = doctor_report()
+    except Exception:  # noqa: BLE001  (the child then says the route could not be judged)
+        report = {"route": NONE, "detail": "the relay could not judge the Codex sign-in route"}
+    return json.dumps({"route": str(report.get("route")), "detail": util.redact(str(report.get("detail") or ""))})
+
+
+def relayed_report() -> dict | None:
+    """In a relayed `ygg doctor`, the route the relay judged in the conductor's environment; None elsewhere."""
+    if not util.env("YGG_VIA_RELAY"):
+        return None
+    try:
+        value = json.loads(util.env(RELAY_SIGN_IN) or "")
+    except ValueError:
+        return None
+    if not isinstance(value, dict) or not isinstance(value.get("route"), str) or \
+            not isinstance(value.get("detail"), str):
+        return None
+    return {"route": value["route"], "detail": util.redact(value["detail"])}
+
 
 def doctor_report() -> dict:
     """`{"route", "detail"}` for `ygg doctor`: the route of a Codex session started now, with a note when the
@@ -560,7 +611,7 @@ def note_launch(data: dict) -> None:
         pin = data.get("codex_pin") or {}
         probed = data.get("role") != "reviewer" or bool(pin.get("probed"))
         granted = {"links": bool(data.get("codex_login_links")), "sign_in": data.get("codex_sign_in")}
-        name, detail = route(session_env(data), session_provider(), probed, version=pin.get("version"),
+        name, detail = route(session_env(data), launch_provider(data), probed, version=pin.get("version"),
                              granted=granted)
         note_route(name, detail)
     except Exception:  # noqa: BLE001  (a reporting step: a failure here must never abort the launch)
@@ -675,6 +726,84 @@ def _set_up_before(folder: int) -> str | None:
         os.close(descriptor)
 
 
+def not_set_up(path: Path) -> str:
+    return "agent_codex_login_dir " + str(path) + NOT_SET_UP
+
+
+# Every lock entry a login folder may hold: Codex's `auth.lock` and its refresh lock, and Yggdrasil's sign-in lease.
+LOCK_NAMES = (LOCK_FILE, REFRESH_LOCK_FILE, LEASE_FILE)
+# The folders codex-cli makes in its home on its own: `tmp` on `codex login status`, `log` (with `codex-login.log`)
+# on every `codex login`. Each must be a real folder of the user's; what is inside is never read.
+FOLDER_NAMES = ("log", "tmp")
+
+
+def known_entries(folder: int) -> bool:
+    """Whether every entry of the open login folder is one Yggdrasil or Codex puts there: `config.toml` holding
+    exactly Yggdrasil's text, `auth.json`, the lock entries and Codex's `log` and `tmp` folders. An auth-only folder
+    passes, so a login planted as v1.1.1 allowed keeps working; this does not prove which program made the
+    folder."""
+    try:
+        names = set(os.listdir(folder))
+    except OSError:
+        return False
+    if not names <= {CONFIG_FILE, LOGIN_FILE, *LOCK_NAMES, *FOLDER_NAMES}:
+        return False
+    return CONFIG_FILE not in names or _set_up_before(folder) == "ours"
+
+
+def lock_problem(folder: int, path: Path) -> str | None:
+    """`<L>/<name> is not a regular file of yours` for the first lock entry that exists and is anything but a
+    regular file of the user's with one link, checked without following links; None when all are absent or safe.
+    Nothing is created, opened or changed."""
+    for name in LOCK_NAMES:
+        problem = _unsafe_entry(folder, path, name)
+        if problem is not None:
+            return problem
+    return None
+
+
+def folder_problem(folder: int, path: Path) -> str | None:
+    """`<L>/<name> is not a real folder of yours` for the first of Codex's `log` and `tmp` that exists and is
+    anything but a folder owned by the user (a link, a regular file, a FIFO), checked without following links; None
+    when both are absent or safe. Nothing inside them is listed or opened."""
+    for name in FOLDER_NAMES:
+        try:
+            info = os.stat(name, dir_fd=folder, follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            info = None
+        if info is None or not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
+            return str(path) + "/" + name + " is not a real folder of yours"
+    return None
+
+
+def eligibility_problem(folder: int, path: Path) -> str | None:
+    """Why the open login folder is not eligible, or None when it is: an entry Yggdrasil or Codex does not put there
+    or a foreign config (`not_set_up`), else an unsafe lock entry (`lock_problem`), else a `log` or `tmp` that is
+    not a real folder of the user's (`folder_problem`). Status, logout, the lease and every launch check this before
+    they use the folder or start any Codex process."""
+    if not known_entries(folder):
+        return not_set_up(path)
+    return lock_problem(folder, path) or folder_problem(folder, path)
+
+
+def set_up_here(folder: int) -> bool:
+    """Whether an open login folder is eligible (`eligibility_problem` finds nothing)."""
+    return eligibility_problem(folder, Path("")) is None
+
+
+def check_set_up(path: Path) -> None:
+    """Refuse a login folder Yggdrasil did not set up, before anything runs in it or is created there."""
+    folder = open_dir(path, "")
+    try:
+        problem = eligibility_problem(folder, path)
+        if problem is not None:
+            raise util.refuse(problem)
+    finally:
+        os.close(folder)
+
+
 def _prepare(path: Path) -> None:
     """Create `L` when it is missing (0700; its missing parents only for the default path), refuse anything but a
     real folder of the user's, refuse an existing folder that is neither empty nor one an earlier login set up
@@ -717,11 +846,11 @@ def status() -> int:
     """`ygg codex status`: `codex login status` in the login folder."""
     path = login_dir()
     check_location(path)
-    binary, found = _codex()
     if not os.path.lexists(str(path)):
         print(NO_LOGIN)
         return 1
-    os.close(open_dir(path, ""))
+    check_set_up(path)  # before any Codex process, its version check included (AC-08)
+    binary, found = _codex()
     _warn(found)
     return _run(binary, ["login", "status"], path)
 
@@ -734,6 +863,7 @@ def logout() -> int:
     if not os.path.lexists(str(path)):
         print(NO_LOGIN)
         return 0
+    check_set_up(path)  # before any Codex process, its version check included (AC-08)
     binary, found = _codex()
     lease = take_lease_exclusive_nb()
     if lease is None:

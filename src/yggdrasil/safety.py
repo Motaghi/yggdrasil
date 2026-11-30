@@ -8,7 +8,6 @@ for admission and never reads as "no interlock".
 
 from __future__ import annotations
 
-import json
 import os
 import uuid
 from pathlib import Path
@@ -119,8 +118,8 @@ def write_marker(kind: str, scope: str | None) -> str:
     directory = _scope_dir(scope)
     util.ensure_dir(directory)
     util.atomic_write(directory / (intent + ".json"),
-                      json.dumps({"kind": kind, "scope": scope or "*", "intent": intent,
-                                  "created_at": util.iso()}) + "\n")
+                      util.json_text({"kind": kind, "scope": scope or "*", "intent": intent,
+                                       "created_at": util.iso()}) + "\n", verbatim=True)
     return intent
 
 

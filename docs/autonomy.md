@@ -12,7 +12,7 @@ You approve three things, through your main session:
 - **Each phase end.** The project manager writes a phase review and the plan for the next phase. Until you approve, only planning and criteria writing continue on that project. Other projects keep running.
 - **Every problem needing your call.** When a project is about to break, or has broken, one of the limits in its plan (time, scope, quality or risk), the project manager stops that part of the work and sends you a plan for what to do. You approve it, reject it or close the project.
 
-Inside those limits the project manager runs alone. Smaller concerns go to the project manager, not to you.
+Inside those limits the project manager runs alone. Smaller concerns go to the project manager alone.
 
 The main-session skill asks questions only in turns you started, with the recommended answer first, and every question and answer is recorded in the tracker. A question waiting for you blocks only the part of the work that needs the answer.
 
@@ -52,7 +52,7 @@ Each programme can hold a short list of standing permissions in `autonomy.yaml`,
 
 When an envelope ends, the programme reviewer writes the **morning go**: a list of everything that happened without you. The reviewer is a separate session that did none of the work. It always runs on the core Claude model, whatever the programme's or plan's model map says.
 
-The list is built from the tracker records, not from the project manager's own account. It has one item for each phase end the project manager approved, each provisional decision and each merge, each with the exact range of commits it produced. The reviewer reads the original brief, the records and the changes, takes the project manager's report as one input, and lists anything the report left out.
+The list is built from the tracker records alone, so the project manager's own account of the work plays no part. It has one item for each phase end the project manager approved, each provisional decision and each merge, each with the exact range of commits it produced. The reviewer reads the original brief, the records and the changes, takes the project manager's report as one input, and lists anything the report left out.
 
 You mark each item ok or not ok. Open items show up on your next turn in the main session and in `ygg status --json` (`morning_go_queue`); the daily digest doesn't list them. An item marked not ok creates a rework record, suspends the work items that depend on it and produces a plan to revert its commits. Running that revert is a hard stop that waits for you.
 

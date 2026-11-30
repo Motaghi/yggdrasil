@@ -33,8 +33,11 @@ REQUEST_LIMIT = 1024 * 1024
 OUTPUT_LIMIT = 1024 * 1024
 # Verbs only Yggdrasil itself runs: never relayable, whatever else says.
 INTERNAL_VERBS = ("hook", "push-guard", "lane-check", "_supervise", "_tend")
-# Verbs the client runs itself, never through the relay.
-LOCAL_VERBS = ("lane-check", "_tend")
+# Verbs the client runs itself, never through the relay: the lane hooks, the local push guard (v1.1.2: both
+# read-only checks that run inside the sandbox) and the tender.
+LOCAL_VERBS = ("lane-check", "push-guard", "_tend")
+# The `hook` actions that are the retained lane-hook aliases: local read-only checks too (v1.1.2).
+LOCAL_HOOK_ACTIONS = ("lane-pre-commit", "lane-commit-msg")
 # The verbs a managed node of any role may run; each verb's own identity and role checks still apply.
 MANAGED_VERBS = (
     "send", "inbox", "tracker", "routemap", "pid", "stage", "wp", "review", "ruling", "acceptance", "issue",
@@ -115,6 +118,27 @@ def normalise(argv: list[str]) -> list[str]:
     return out
 
 
+def sent_kinds(argv: list[str]) -> list[str]:
+    """The `--kind` values of a `ygg send` call, in either `--kind value` or `--kind=value` form, scanned left to
+    right: the value after `--kind` is never read as an option itself, and nothing after `--` is an option."""
+    if argv[:1] != ["send"]:
+        return []
+    kinds, at = [], 1
+    while at < len(argv):
+        value = argv[at]
+        if value == "--":
+            break
+        if value == "--kind":
+            if at + 1 < len(argv):
+                kinds.append(argv[at + 1])
+            at += 2
+            continue
+        if value.startswith("--kind="):
+            kinds.append(value[len("--kind="):])
+        at += 1
+    return kinds
+
+
 def file_positions(argv: list[str]) -> list[int]:
     return [i + 1 for i, value in enumerate(argv[:-1]) if value in FILE_OPTIONS and i >= 1]
 
@@ -127,11 +151,13 @@ def is_relayable(argv: list[str]) -> bool:
 # ---------------------------------------------------------------- client
 
 def client_wanted(argv: list[str]) -> bool:
-    """Whether this `ygg` runs as a relay client: YGG_RELAY is set and the verb is neither a lane hook nor the
-    tender (nor a bare `--version` or `--help`, which read nothing)."""
+    """Whether this `ygg` runs as a relay client: YGG_RELAY is set and the verb is neither a lane hook, its
+    retained `ygg hook` alias, nor the tender (nor a bare `--version` or `--help`, which read nothing)."""
     if not os.environ.get("YGG_RELAY") or os.environ.get("YGG_VIA_RELAY"):
         return False
     if not argv or argv[0] in LOCAL_VERBS or argv[0] in ("--version", "-h", "--help"):
+        return False
+    if argv[0] == "hook" and argv[1:2] and argv[1] in LOCAL_HOOK_ACTIONS:
         return False
     return True
 
@@ -179,6 +205,9 @@ def client_main(argv: list[str]) -> int:
     argv = normalise(list(argv))
     files = {}
     try:
+        for kind in sent_kinds(argv):
+            from . import ratatoskr
+            ratatoskr.check_kind(kind)  # before a body file is read; the supervisor checks it again
         for position in file_positions(argv):
             from . import commands
             files[str(position)] = commands.read_body_file(argv[position])
@@ -334,7 +363,7 @@ class Refused(Exception):
 
 
 def _remove_tree(path: Path) -> bool:
-    """Link-safe removal (invariant T rule 3); a host whose rmtree may follow links keeps the folder."""
+    """Link-safe removal; a host whose rmtree may follow links keeps the folder."""
     if not getattr(shutil.rmtree, "avoids_symlink_attacks", False):
         return False
     try:
@@ -606,6 +635,15 @@ class Server:
             environment.pop(key, None)
         return environment
 
+    def _child_environment(self, request_id: str, temporary: Path, argv: list[str]) -> dict:
+        """`_environment`, plus for `ygg doctor` the Codex sign-in route judged here in the supervisor, whose
+        environment is the conductor's: the child lacks CODEX_API_KEY and CODEX_HOME, so it cannot judge it."""
+        environment = self._environment(request_id, temporary)
+        if argv[:1] == ["doctor"]:
+            from . import codexsignin
+            environment[codexsignin.RELAY_SIGN_IN] = codexsignin.relay_report()
+        return environment
+
     def _start(self, request_id: str, value: dict) -> None:
         from . import launcher
         argv = list(value["argv"])
@@ -629,7 +667,7 @@ class Server:
         if self.ygg is None:
             self.ygg = launcher.ygg_executable()
         self.sequence += 1
-        environment = self._environment(request_id, temporary)
+        environment = self._child_environment(request_id, temporary, argv)
         stdin = open(capture / "stdin", "w+")
         stdin.write(value["stdin"])
         stdin.flush()

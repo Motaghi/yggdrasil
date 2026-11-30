@@ -9,7 +9,7 @@ from datetime import timedelta
 import pytest
 
 from yggdrasil import util
-from test_round2 import world  # noqa: F401  (shared fixture)
+from test_fixes_02 import world  # noqa: F401  (shared fixture)
 
 
 @pytest.fixture

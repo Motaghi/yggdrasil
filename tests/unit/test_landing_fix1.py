@@ -1,6 +1,6 @@
 """Landing review finding 1: a package reopened after the merge into main keeps its project open."""
 
-from test_round2 import package, world  # noqa: F401  (shared fixture)
+from test_fixes_02 import package, world  # noqa: F401  (shared fixture)
 
 from yggdrasil import mergecheck, reducer, tracker
 

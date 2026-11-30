@@ -2,7 +2,7 @@
 
 The user agrees once, with a user-only verb that records the agreement, and the version of the rule set agreed,
 in the user-only agreement layer (`config.agreement_path()`):
-- `ygg agents allow-standard` (ruling 129) shows the exact rules, and with `--yes` agrees to them;
+- `ygg agents allow-standard` shows the exact rules, and with `--yes` agrees to them;
 - `ygg agents allow-minimal` agrees to the strict minimum;
 - `ygg agents revoke` withdraws either (`revoke-minimal` is the older name).
 No config file, profile, programme, PID or package can carry the agreement. Until then no rule is written, and a
@@ -28,7 +28,6 @@ Paths are written absolute (`//`): a `/path` rule in a `--settings` file is anch
 
 from __future__ import annotations
 
-import json
 import os
 from pathlib import Path
 
@@ -66,7 +65,7 @@ NEEDED_TEXT = "Yggdrasil's agent rules changed. Run ygg agents allow-standard to
 
 
 def agreement_path() -> Path:
-    """The user's agreement (rulings 129 and 134, AC-19): `<files root>/_ygg/agents-agreement.json`, written only by
+    """The user's agreement (AC-19): `<files root>/_ygg/agents-agreement.json`, written only by
     the user-only `ygg agents` verbs, with the profile, the rule-set version agreed, the programmes it covers and
     its origin. The files root itself, whichever tracker is chosen: the Linear tracker's local cache lives in the
     state root, and a wiped state root must not take the user's agreement with it."""
@@ -181,7 +180,7 @@ def _record(profile: str, programme: str | None = None) -> Path:
               "programmes": _programmes_for(profile, programme) if profile in VERSIONS else [],
               "origin": "user", "recorded_at": util.iso()}
     util.ensure_dir(path.parent)
-    util.atomic_write(path, json.dumps(record, indent=2) + "\n", mode=0o600)
+    util.atomic_write(path, util.json_text(record, indent=2) + "\n", mode=0o600, verbatim=True)
     return path
 
 
@@ -256,7 +255,7 @@ def hold_reason(node: dict) -> str | None:
 def _lane_runs_elsewhere(node: dict, cli: str) -> bool:
     """Whether `node` works in a lane whose recorded runtime is not `cli` (CB-D6). Its launch is refused for the
     runtime before any permission rule is written, and a Codex lane's working folder is a clone box, which trusted
-    code never resolves (invariant T), so no permission path is calculated for it. Read from the lane's record
+    code never resolves (the box rule), so no permission path is calculated for it. Read from the lane's record
     and the state root only; an unreadable answer counts as elsewhere, so the box is never resolved."""
     from . import launcher, state
     try:

@@ -306,7 +306,7 @@ def release_locks(targets: list) -> list[str]:
         if data.get("cli") == "codex" or (cwd and _in_a_box(str(cwd))):
             # A Codex receipt's folder is a box or a scratch folder, and a folder inside a registered box is the
             # agent's whatever the receipt says: trusted code never stats it or runs git there (v1.1.1,
-            # invariant T); the tender's `prepare --sole` removes a stale lock in a box.
+            # the box rule); the tender's `prepare --sole` removes a stale lock in a box.
             continue
         if not cwd or not os.path.isdir(str(cwd)):
             continue

@@ -4,7 +4,7 @@ running alongside today's readers."""
 import json
 
 from yggdrasil import util
-from test_round2 import clear_caches, world  # noqa: F401  (shared fixture)
+from test_fixes_02 import clear_caches, world  # noqa: F401  (shared fixture)
 
 
 def test_fold_is_pure_and_deterministic():
@@ -108,7 +108,7 @@ def test_journal_revision_advances_on_every_save(world):
 # queued. Nothing about the decision is stored. The shadow view agrees with status in both states.
 def _pending_retry(world, held: bool):
     from yggdrasil import state
-    from test_round3 import receipt_file
+    from test_fixes_03 import receipt_file
     receipt_file("act-0042", pid=999999, outcome="confirmed", exited_at="2026-11-16T00:00:01Z", exit_code=1,
                  started_at="2026-11-16T00:00:00Z", retries_used=0)
     state.save_runtime("tl1", {"state": "running", "activation": "act-0042", "outcome": "confirmed"})

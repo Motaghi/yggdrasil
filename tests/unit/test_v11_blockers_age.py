@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 
-from test_round2 import clear_caches, package, world  # noqa: F401  (fixture and helper)
+from test_fixes_02 import clear_caches, package, world  # noqa: F401  (fixture and helper)
 
 SECTIONS = ["Destination", "Frontier", "Blockers", "Decisions so far", "Fog", "Out of scope"]
 

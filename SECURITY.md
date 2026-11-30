@@ -2,13 +2,13 @@
 
 ## Reporting a vulnerability
 
-Please report security problems privately, not in a public issue or pull request.
+Please report security problems privately, and keep them out of public issues and pull requests.
 
 Use GitHub's private vulnerability reporting: open the repository's **Security** tab and choose **Report a vulnerability**. Include what you found, the commit or release you tested, the steps to reproduce it, and what an attacker could do with it. You will get an answer in that private advisory, and we will agree with you on when the fix and the details are published.
 
 ## What counts
 
-This version's guards are accident guards, not containment. Its threat model and the known ways around the guards are written down in [docs/security.md](docs/security.md#known-gaps). A report that one of those listed gaps can be used is welcome but is not a new vulnerability. Reports we especially want:
+This version's guards protect against accidents only. Its threat model and the known ways around the guards are written down in [docs/security.md](docs/security.md#known-gaps). A report that one of those listed gaps can be used is welcome but is not a new vulnerability. Reports we especially want:
 
 - a guard or check behaving differently from what [docs/security.md](docs/security.md) says;
 - a way for an agent session to run a command reserved for the user through `ygg` itself while its session markers are still set;

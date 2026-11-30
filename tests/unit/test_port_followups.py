@@ -6,7 +6,7 @@ import sys
 import threading
 
 import pytest
-from test_round2 import clear_caches, world  # noqa: F401  (shared fixture)
+from test_fixes_02 import clear_caches, world  # noqa: F401  (shared fixture)
 from test_t3_close import _alerts, _merged, _removes, lane  # noqa: F401  (shared fixture and helpers)
 
 from yggdrasil import util

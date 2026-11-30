@@ -1,7 +1,7 @@
 """The work-ahead gate as a reducer blocker: withheld work stays out of the work set and stays owed."""
 
 from yggdrasil import util
-from test_round2 import clear_caches, package, wait_exit, world  # noqa: F401  (shared fixture)
+from test_fixes_02 import clear_caches, package, wait_exit, world  # noqa: F401  (shared fixture)
 
 
 def owed(node):
